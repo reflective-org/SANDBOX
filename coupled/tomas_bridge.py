@@ -16,6 +16,7 @@ gas-model bridge. Proper packaging: DEFERRED.
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 
@@ -194,8 +195,55 @@ def particle_sulfate_mw(molar_so4_transfer=False) -> float:
     return MW_SO4 if molar_so4_transfer else MW_H2SO4
 
 
+#: Diagnostic scalars a diagnosing microphysics step returns (in its 4th output, a dict of float64
+#: scalars): kg of DRY mass (Mk summed over all species columns except water) per grid cell over the call.
+DIAG_MASS_KEYS = ("nuc_kg", "cond_kg", "coag_growth_kg")
+#: Extra per-call counters of the in-TOMAS adaptive gas sub-stepping: summed over calls (counts) / OR-ed.
+DIAG_COUNT_KEYS = ("n_sub", "n_coag")
+DIAG_ANY_KEYS = ("hit_cap",)
+
+_DRY_COLS = np.array([c != SRTH2O for c in range(tcfg.ICOMP)])   # static dry-species column mask
+
+#: tomas-jax branch that carries the options the coupling layer can request but the pinned submodule lacks.
+_NEEDS_BRANCH = "feat/dev-sai-coupling-adaptive-coag"
+
+
+def _dry_mass(Mk):
+    """Total dry mass [kg/cell]: Mk summed over every species column except aerosol water."""
+    return jnp.sum(jnp.where(jnp.asarray(_DRY_COLS)[None, :], Mk, 0.0))
+
+
+def _make_step_kwargs(coag_solver, gas_substep, gas_substep_frac, gas_max_substeps, process_diag=False):
+    """Extra ``make_step`` kwargs, passed ONLY when non-default so the pinned tomas-jax (which lacks
+    them) keeps working. A non-default value on a tomas-jax that does not accept it raises clearly."""
+    want = {}
+    if coag_solver != "euler_fixed":
+        want["coag_solver"] = coag_solver
+    if gas_substep is not None:
+        want["gas_substep"] = gas_substep
+        if float(gas_substep_frac) != 0.1:
+            want["gas_substep_frac"] = float(gas_substep_frac)
+        if int(gas_max_substeps) != 16384:
+            want["gas_max_substeps"] = int(gas_max_substeps)
+    if process_diag:
+        want["process_diag"] = True
+    if want:
+        accepted = set(inspect.signature(make_step).parameters)
+        missing = sorted(set(want) - accepted)
+        if missing:
+            raise RuntimeError(
+                f"the checked-out tomas-jax make_step does not support {missing} (requested: "
+                f"{ {k: want[k] for k in missing} }); these need the tomas-jax branch "
+                f"{_NEEDS_BRANCH} (adaptive-coag merged with the SAI-coupling pin). Update the "
+                f"tomas-jax submodule to it, or use the defaults (coag_solver='euler_fixed', "
+                f"tomas_gas_substep=None).")
+    return want
+
+
 def make_microphysics_step(switches, ion_pair_rate=0.0, coag_kernel_scale=1.0, water_every_process=False,
-                           nuc_org_mass_frac=0.1, molar_so4_transfer=False, n_coag_substeps=10):
+                           nuc_org_mass_frac=0.1, molar_so4_transfer=False, n_coag_substeps=10,
+                           process_diagnostics=False, coag_solver="euler_fixed", gas_substep=None,
+                           gas_substep_frac=0.1, gas_max_substeps=16384, diag_source="auto"):
     """Build the TOMAS ``step_fn(Nk,Mk,Gc,xk,temp,pres,boxvol,rh,alpha,dt,**kw)->(Nk,Mk,Gc)``.
 
     Uses the Marianna-validated scheme choices; SO2 chemistry is omitted. Returns ``None`` if no
@@ -210,18 +258,72 @@ def make_microphysics_step(switches, ion_pair_rate=0.0, coag_kernel_scale=1.0, w
     TOMAS gas->particle sulfate transfer (nucleation incl. its gas-limited clamp, condensation incl. the
     tiny-sink dump) conserve moles: kg H2SO4 leaving ``Gc`` -> x96/98 kg SO4 into ``Mk`` (L13); False is
     TOMAS's kg-for-kg default, bitwise. ``n_coag_substeps`` (static) is the number of forward-Euler
-    coagulation sub-steps per call (TOMAS default 10, bitwise)."""
+    coagulation sub-steps per call (TOMAS default 10, bitwise).
+
+    ``coag_solver`` / ``gas_substep`` / ``gas_substep_frac`` / ``gas_max_substeps`` are forwarded to
+    ``make_step`` ONLY when non-default (they need the merged tomas-jax; on the pin a non-default value
+    raises, naming the branch).
+
+    ``process_diagnostics`` makes the step return ``(Nk, Mk, Gc, info)`` where ``info`` holds float64
+    scalars ``nuc_kg``, ``cond_kg``, ``coag_growth_kg`` (kg DRY mass per cell over the call; dry = all
+    species columns but water): nucleation / condensation = dry mass after minus before; coagulation
+    growth = sum over bins of max(dM_dry,k, 0). Source (``diag_source``): "tomas" = tomas-jax's own
+    ``process_diag`` counters (the only option once nucleation/condensation are interleaved by
+    ``gas_substep``; the info dict then also carries the sub-step counters); "split" = one
+    ``make_step((p,), jit=False)`` per active process composed in ``_PROCESS_ORDER`` inside ONE
+    ``jax.jit`` with dry mass differenced between processes (identical numerics to the combined step,
+    needs no tomas-jax support); "auto" = "tomas" if ``gas_substep`` else "split"."""
     procs = active_processes(switches)
     if not procs:
         return None
-    step = make_step(procs, cond_method=_COND_METHOD, nucl_scheme=_NUCL_SCHEME,
-                     water_scheme=_WATER_SCHEME, water_every_process=bool(water_every_process),
-                     molar_so4_transfer=bool(molar_so4_transfer),
-                     n_coag_substeps=int(n_coag_substeps))
+    if diag_source not in ("auto", "split", "tomas"):
+        raise ValueError(f"diag_source must be 'auto', 'split' or 'tomas', got {diag_source!r}")
+    source = diag_source if diag_source != "auto" else ("tomas" if gas_substep else "split")
+    if process_diagnostics and source == "split" and gas_substep:
+        raise ValueError("process diagnostics by 'split' are impossible with gas_substep (nucleation and "
+                         "condensation are interleaved inside TOMAS); use diag_source='tomas'")
+    common = dict(cond_method=_COND_METHOD, nucl_scheme=_NUCL_SCHEME, water_scheme=_WATER_SCHEME,
+                  water_every_process=bool(water_every_process),
+                  molar_so4_transfer=bool(molar_so4_transfer), n_coag_substeps=int(n_coag_substeps))
+    extra = _make_step_kwargs(coag_solver, gas_substep, gas_substep_frac, gas_max_substeps,
+                              process_diag=bool(process_diagnostics) and source == "tomas")
     fion = float(ion_pair_rate)
     coag_scale = float(coag_kernel_scale)
     org_frac = float(nuc_org_mass_frac)
 
-    def step_fn(*args, **kwargs):
-        return step(*args, fion=fion, coag_kernel_scale=coag_scale, nuc_org_mass_frac=org_frac, **kwargs)
-    return step_fn
+    if not process_diagnostics:
+        step = make_step(procs, **common, **extra)
+
+        def step_fn(*args, **kwargs):
+            return step(*args, fion=fion, coag_kernel_scale=coag_scale, nuc_org_mass_frac=org_frac, **kwargs)
+        return step_fn
+
+    if source == "tomas":
+        step = make_step(procs, **common, **extra)
+        keep = DIAG_MASS_KEYS + DIAG_COUNT_KEYS + DIAG_ANY_KEYS
+
+        def step_fn(*args, **kwargs):
+            Nk, Mk, Gc, info = step(*args, fion=fion, coag_kernel_scale=coag_scale,
+                                    nuc_org_mass_frac=org_frac, **kwargs)
+            return Nk, Mk, Gc, {k: jnp.asarray(info[k], dtype=jnp.float64) for k in keep if k in info}
+        return step_fn
+
+    singles = {p: make_step((p,), jit=False, **common, **extra) for p in procs}
+
+    @jax.jit
+    def step_fn_split(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, **kwargs):
+        kw = dict(fion=fion, coag_kernel_scale=coag_scale, nuc_org_mass_frac=org_frac, **kwargs)
+        zero = jnp.zeros((), dtype=jnp.float64)
+        info = {k: zero for k in DIAG_MASS_KEYS}
+        for p in procs:                                   # _PROCESS_ORDER (active_processes keeps it)
+            Mk_pre = Mk
+            Nk, Mk, Gc = singles[p](Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, **kw)
+            if p == "coagulation":
+                dM = jnp.where(jnp.asarray(_DRY_COLS)[None, :], Mk - Mk_pre, 0.0).sum(axis=1)
+                info["coag_growth_kg"] = jnp.sum(jnp.maximum(dM, 0.0))
+            elif p == "nucleation":
+                info["nuc_kg"] = _dry_mass(Mk) - _dry_mass(Mk_pre)
+            elif p == "condensation":
+                info["cond_kg"] = _dry_mass(Mk) - _dry_mass(Mk_pre)
+        return Nk, Mk, Gc, info
+    return step_fn_split

@@ -617,7 +617,7 @@ def run_one(set_name, spec):
     """Run one case and save its state.npz; returns a summary-row dict."""
     from coupled import dilution as dl
     from coupled.driver import run_coupled
-    from coupled.tomas_bridge import _bad
+    from coupled.tomas_bridge import _bad, BOXVOL_CM3
 
     out = case_dir(set_name, spec)
     os.makedirs(out, exist_ok=True)
@@ -641,6 +641,15 @@ def run_one(set_name, spec):
     dp_mid = 10 ** (0.5 * (logdp[:-1] + logdp[1:]))
     final = os.path.join(out, "state.npz")
     tmp = os.path.join(out, "state.partial.npz")      # atomic: skip-if-exists never sees a torn file
+    # process diagnostics (only with process_diagnostics): the driver's cumulatives are kg per BOXVOL on
+    # the V0 basis -> whole-plume kg = x V0 / BOXVOL. Optional keys: NOT in REQUIRED_KEYS.
+    proc_diag = {}
+    for k in PROCESS_DIAG_KEYS:
+        if k in aero:
+            proc_diag[f"{k}_kg"] = aero[k] * (V0_CM3[spec.v0] / BOXVOL_CM3)
+    for k in TOMAS_COUNTER_KEYS:                       # in-TOMAS sub-step counters (cumulative)
+        if k in aero:
+            proc_diag[k] = aero[k]
     np.savez(tmp,
              t=t, x=x, species=list(IDX), M=M,
              SA=aero["SA"], radius_cm=aero["radius_cm"], h2so4wp=aero["h2so4wp"],
@@ -651,7 +660,7 @@ def run_one(set_name, spec):
              so2_chem_loss_cum=aero["so2_chem_loss_cum"], V_ratio_applied=aero["V_ratio_applied"],
              J_tmid=jrec["t_mid"], J=jrec["J"], J_equations=jrec["equations"],
              ic_file=os.path.relpath(ic_path(spec.site), _SANDBOX), ic_sha256=ic_sha256(spec.site),
-             micro_settings=micro_settings_json(sc))
+             micro_settings=micro_settings_json(sc), **proc_diag)
     os.replace(tmp, final)
     if spec.oh_pinned:
         oh = x[:, IDX["OH"]]
@@ -665,12 +674,21 @@ def run_one(set_name, spec):
                 N_max=float(sd["n_cm3"].sum(axis=1).max()), SA_max=float(np.nanmax(aero["SA"])),
                 sulfate_end=float(aero["particulate_S"][-1]),
                 so2_chem_loss_cum_end=float(aero["so2_chem_loss_cum"][-1]),
+                **{f"{k}_end": float(v[-1]) for k, v in proc_diag.items() if k.endswith("_cum_kg")},
+                **{f"{k}_end": float(v[-1]) for k, v in proc_diag.items() if k in TOMAS_COUNTER_KEYS},
                 wall_s=time.time() - t0)
 
+
+#: optional state.npz series from ``process_diagnostics`` (aerosol-dict names; saved as ``<name>_kg``)
+PROCESS_DIAG_KEYS = ("nuc_mass_cum", "cond_mass_cum", "coag_growth_cum")
+#: in-TOMAS adaptive sub-step counters (cumulative; present with process_diagnostics + tomas_gas_substep)
+TOMAS_COUNTER_KEYS = ("tomas_n_sub", "tomas_n_coag", "tomas_hit_cap")
 
 _SUMMARY_NAN = dict(steps=-1, t_end_d=float("nan"), early_stopped="", SO2_end_ppt=float("nan"),
                     H2SO4_max_ppt=float("nan"), N_max=float("nan"), SA_max=float("nan"),
                     sulfate_end=float("nan"), so2_chem_loss_cum_end=float("nan"),
+                    **{f"{k}_kg_end": float("nan") for k in PROCESS_DIAG_KEYS},
+                    **{f"{k}_end": float("nan") for k in TOMAS_COUNTER_KEYS},
                     wall_s=float("nan"))
 
 

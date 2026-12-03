@@ -47,7 +47,8 @@ import numpy as np
 
 # model_bridge puts gas_phase_chemistry on sys.path (interim; see DEFERRED) -- import it first.
 from .model_bridge import initial_state, to_model_config
-from .tomas_bridge import (initial_tomas_state, make_microphysics_step, SRTSO4,
+from .tomas_bridge import (DIAG_ANY_KEYS, DIAG_MASS_KEYS, DIAG_COUNT_KEYS,
+                           initial_tomas_state, make_microphysics_step, SRTSO4,
                            BOXVOL_CM3, MW_H2SO4, particle_sulfate_mw)
 from .aerosol_props import het_inputs
 from . import heating as _heating
@@ -153,7 +154,7 @@ _H2SO4_NEGLIGIBLE = 1.0e5
 
 
 def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, floor, cap, dt_start,
-                  on_accept=None, nuc_eps=0.0, n_ref=1.0e3, prod_ref="envelope", handoff="end"):
+                  on_accept=None, nuc_eps=0.0, n_ref=1.0e3, prod_ref="envelope", handoff="end", diag=None):
     """Adaptive TOMAS micro-loop over [t0, t1] consuming the gas H2SO4 envelope (approach B).
 
     ``env_h2so4_conc(t) -> gaseous H2SO4 [molec/cm^3]`` is the gas solution WITHOUT any aerosol sink
@@ -205,6 +206,13 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
     split, second order). The second half is not lost: the next step (or the interval end, where the
     driver sets gas = envelope(t1) - removal) picks it up.
 
+    ``diag`` (optional dict, mutated in place) turns on the per-process diagnostics: ``tomas_step`` must
+    then be a diagnosing step returning ``(Nk, Mk, Gc, info)`` (``tomas_bridge.make_microphysics_step(
+    process_diagnostics=True)``). The info scalars are summed over ACCEPTED micro-steps only (a rejected
+    step's output is discarded with its state) and ``hit_cap`` is OR-ed; they ride in the same single
+    device->host transfer as the finite flag, so there is no extra sync. A dict (rather than an extra
+    return value) keeps the 4-tuple return that every caller unpacks.
+
     Shared verbatim by the JAX driver (``sol.evaluate``) and the NumPy mirror (SciPy ``sol.sol``) so the
     two-level stepping is identical across backends. Returns ``(tstate, removal_kg, next_dt, n_micro)``.
     """
@@ -225,6 +233,7 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
     n_prev = float(jnp.sum(Nk)) / boxvol if track_n else 0.0   # total number [#/cm^3] at t
     frac_nuc = 0.0
     nuc_noted = False
+    diag_acc = None if diag is None else {}
     while t < t1 - 1e-9:
         dt = min(dt, t1 - t)
         t_end = t + dt
@@ -240,19 +249,29 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
         env_hand = env_h2so4_conc(t + 0.5 * dt) if mid else env_end
         avail_kg = max(conc_to_mass(env_hand, BOXVOL_CM3, MW_H2SO4) - removal_kg, 0.0)
         Gc_in = Gc.at[SRTSO4].set(avail_kg)
-        Nk2, Mk2, Gc2 = tomas_step(Nk, Mk, Gc_in, tstate.xk, tstate.temp, tstate.pres,
-                                   tstate.boxvol, tstate.rh, tstate.alpha, float(dt),
-                                   fn_scale=nuc_scale)
+        _out = tomas_step(Nk, Mk, Gc_in, tstate.xk, tstate.temp, tstate.pres,
+                          tstate.boxvol, tstate.rh, tstate.alpha, float(dt), fn_scale=nuc_scale)
+        if diag is None:
+            Nk2, Mk2, Gc2 = _out
+            _dkeys, _dvals = (), ()
+        else:
+            Nk2, Mk2, Gc2, _info = _out
+            _dkeys = tuple(sorted(_info))
+            _dvals = tuple(_info[k] for k in _dkeys)
         # ONE device->host transfer for the two scalars the loop needs (finite flag + leftover H2SO4),
         # instead of ~4 separate .item() syncs -- the per-step sync/dispatch was ~40 ms (vs ~1.6 ms for
         # the TOMAS step itself), so batching + the host-interpolated envelope is the whole speedup.
         _finite_flag = (jnp.all(jnp.isfinite(Nk2)) & jnp.all(jnp.isfinite(Mk2))
                         & jnp.all(jnp.isfinite(Gc2))).astype(jnp.float64)
+        _scal = [_finite_flag, Gc2[SRTSO4]]
         if track_n:   # the new particle number rides in the same single transfer
-            _flag, _gc_so4, _nsum = (float(v) for v in np.asarray(
-                jnp.stack([_finite_flag, Gc2[SRTSO4], jnp.sum(Nk2)])))
-        else:
-            _flag, _gc_so4 = (float(v) for v in np.asarray(jnp.stack([_finite_flag, Gc2[SRTSO4]])))
+            _scal.append(jnp.sum(Nk2))
+        _scal.extend(jnp.asarray(v, dtype=jnp.float64) for v in _dvals)   # diagnostics: same transfer
+        _host = [float(v) for v in np.asarray(jnp.stack(_scal))]
+        _flag, _gc_so4 = _host[0], _host[1]
+        if track_n:
+            _nsum = _host[2]
+        _dhost = dict(zip(_dkeys, _host[len(_host) - len(_dkeys):]))
         finite = _flag > 0.5
         at_floor = dt <= floor * (1.0 + 1e-9)
         if not finite:
@@ -287,6 +306,9 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
                   f"accepting -- microphysics finite but the gas->TOMAS coupling is under-resolved "
                   f"here. Lower micro_floor_s for a tighter split.")
         Nk, Mk, Gc = Nk2, Mk2, Gc2                                    # accept
+        for _k, _v in _dhost.items():                                 # diagnostics: accepted steps only
+            diag_acc[_k] = max(diag_acc.get(_k, 0.0), _v) if _k in DIAG_ANY_KEYS \
+                else diag_acc.get(_k, 0.0) + _v
         removal_kg += max(avail_kg - _gc_so4, 0.0)                     # leftover H2SO4 pulled above
         if on_accept is not None:                                     # diagnostics hook
             on_accept(t, dt, frac_prod, frac_nuc)
@@ -297,7 +319,24 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
         n_micro += 1
         if frac_prod < 0.5 * eps and (not nuc_ctl or frac_nuc < 0.5 * nuc_eps):
             dt = min(dt * 2.0, cap)                                   # relax: both comfortably under
+    if diag is not None:
+        diag.update(diag_acc)
     return tstate._replace(Nk=Nk, Mk=Mk, Gc=Gc), removal_kg, max(dt, floor), n_micro
+
+
+def _diag_step_kwargs(scenario) -> dict:
+    """Extra ``make_microphysics_step`` kwargs from the scenario's coag-solver / gas-substep / process-
+    diagnostics fields -- EMPTY at the defaults, so default runs call it exactly as before."""
+    kw = {}
+    if scenario.coag_solver != "euler_fixed":
+        kw["coag_solver"] = scenario.coag_solver
+    if scenario.tomas_gas_substep is not None:
+        kw.update(gas_substep=scenario.tomas_gas_substep,
+                  gas_substep_frac=float(scenario.gas_substep_frac),
+                  gas_max_substeps=int(scenario.gas_max_substeps))
+    if scenario.process_diagnostics:
+        kw.update(process_diagnostics=True, diag_source=scenario.diag_source)
+    return kw
 
 
 def _envelope_pts(dt_couple: float) -> int:
@@ -432,7 +471,8 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
                                         water_every_process=bool(scenario.water_every_process),
                                         nuc_org_mass_frac=float(scenario.nuc_org_mass_frac),
                                         molar_so4_transfer=bool(scenario.molar_so4_transfer),
-                                        n_coag_substeps=int(scenario.tomas_coag_substeps))
+                                        n_coag_substeps=int(scenario.tomas_coag_substeps),
+                                        **_diag_step_kwargs(scenario))
     tomas_active = tomas_step is not None
     tstate = initial_tomas_state(scenario) if tomas_active else None
     molar_so4 = bool(scenario.molar_so4_transfer)   # Mk[:,SRTSO4] is SO4 (96) vs H2SO4-equiv (98) mass
@@ -562,6 +602,11 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
     # it (exp(sum kdil*dt)), and the V(t0)/V0-weighted chemical SO2 loss of every gas solve
     vr_applied = 1.0
     so2_loss_cum = 0.0
+    diag_on = bool(scenario.process_diagnostics) and tomas_active
+    _dcum = {k: 0.0 for k in (*DIAG_MASS_KEYS, *DIAG_COUNT_KEYS)}   # kg per BOXVOL on the V0 basis / counts
+    _dany = {"hit_cap": 0.0}
+    _diag_rows = [(0.0, 0.0, 0.0)]
+    _gas_rows = [(0.0, 0.0, 0.0)]
     budget_list = [(so2_loss_cum, vr_applied)]
     nk_list, dp_list = ([_sizedist_record()[0]], [_sizedist_record()[1]]) if (
         return_size_dist and tomas_active) else (None, None)
@@ -636,11 +681,18 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
                               f"(stall #{len(_gas_retries)})", flush=True)
                 sol = step_retry(yc, t0, t1, args, save_ts=ts_grid)
             env_grid = np.asarray(sol.ys[:, h2so4_idx]); yc_end = sol.ys[-1]
+            _dint = {} if diag_on else None
             tstate, removal_kg, dt_micro, n_micro = micro_consume(
                 lambda tt: float(np.interp(tt, ts_grid, env_grid)), t0, t1, tstate, tomas_step,
                 nuc_scale, eps, floor, cap, dt_micro, on_accept=micro_diagnostics,
-                nuc_eps=nuc_eps, n_ref=n_ref, prod_ref=prod_ref, handoff=handoff)
+                nuc_eps=nuc_eps, n_ref=n_ref, prod_ref=prod_ref, handoff=handoff, diag=_dint)
             micro_total += n_micro
+            if diag_on:   # box-basis kg over this interval; the box was V(t0) -> x V(t0)/V0 (as so2 below)
+                for _k in DIAG_MASS_KEYS:
+                    _dcum[_k] += _dint.get(_k, 0.0) * vr_applied
+                for _k in DIAG_COUNT_KEYS:
+                    _dcum[_k] += _dint.get(_k, 0.0)
+                _dany["hit_cap"] = max(_dany["hit_cap"], _dint.get("hit_cap", 0.0))
             yc = yc_end
             env_end_kg = conc_to_mass(float(env_grid[-1]), BOXVOL_CM3, MW_H2SO4)   # envelope(t1)
             yc = yc.at[h2so4_idx].set(
@@ -698,6 +750,9 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
         _aero = _aero_record()
         aero_list.append(_aero)
         budget_list.append((so2_loss_cum, vr_applied))
+        if diag_on:
+            _diag_rows.append(tuple(_dcum[k] for k in DIAG_MASS_KEYS))
+            _gas_rows.append((_dcum["n_sub"], _dcum["n_coag"], _dany["hit_cap"]))
         if nk_list is not None:
             nk, dp = _sizedist_record()
             nk_list.append(nk)
@@ -717,6 +772,12 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
         out.append({"SA": a[:, 0], "radius_cm": a[:, 1], "h2so4wp": a[:, 2],
                     "particulate_S": a[:, 3], "T": a[:, 4],
                     "so2_chem_loss_cum": b[:, 0], "V_ratio_applied": b[:, 1]})
+        if diag_on:   # cumulative dry mass by process [kg per BOXVOL, V0 basis]
+            d = np.asarray(_diag_rows)
+            out[-1].update({"nuc_mass_cum": d[:, 0], "cond_mass_cum": d[:, 1], "coag_growth_cum": d[:, 2]})
+            if scenario.tomas_gas_substep is not None:   # in-TOMAS sub-step counters (cumulative)
+                g = np.asarray(_gas_rows)
+                out[-1].update({"tomas_n_sub": g[:, 0], "tomas_n_coag": g[:, 1], "tomas_hit_cap": g[:, 2]})
     if return_state:
         out.append(tstate)
     if return_size_dist:

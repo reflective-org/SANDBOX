@@ -41,6 +41,12 @@ LEGACY_SCHUMANN_REGIMES = ("D1", "D2", "D3", "D5", "burst")
 #: Photolysis drivers understood by the model (validated -> no silent mis-gate of the sulfur chain).
 PHOTOLYSIS_MODES = ("reference", "sza", "tuvx")
 
+#: TOMAS coagulation integrators (tomas-jax make_step ``coag_solver``); only the first exists on the pin.
+COAG_SOLVERS = ("euler_fixed", "euler_adaptive", "heun_adaptive")
+
+#: Sources of the per-process dry-mass diagnostics (see ``CoupledScenario.diag_source``).
+DIAG_SOURCES = ("auto", "split", "tomas")
+
 #: Process switches that are actually wired today. Phase 3 wired the TOMAS microphysics trio; Phase 4
 #: aerosol_to_j; Phase 5 heating_to_t; Phase 6 dilution -- so all switches are now implemented.
 _IMPLEMENTED_SWITCHES = frozenset(
@@ -206,6 +212,21 @@ class CoupledScenario:
     # default 10 = TOMAS's own default, bitwise the v1 runs). The driver's adaptive micro-step already
     # resolves the coupling, so 1 is enough there and ~3x cheaper per run (RUNS_V2.md L31).
     tomas_coag_substeps: int = 10
+    # --- coagulation solver / in-TOMAS gas sub-stepping / process diagnostics (coag-diag study) ---
+    # Coagulation integrator inside TOMAS (tomas-jax make_step coag_solver). The default is the pinned
+    # tomas-jax's only one; the others need the merged adaptive-coag branch (a clear error otherwise).
+    coag_solver: str = "euler_fixed"     # euler_fixed | euler_adaptive | heun_adaptive
+    # None (default) or "adaptive": TOMAS sub-steps nucleation/condensation itself (needs the merged branch)
+    tomas_gas_substep: str | None = None
+    gas_substep_frac: float = 0.1        # criterion f of the adaptive gas sub-step (merged branch)
+    gas_max_substeps: int = 16384        # sub-step cap per TOMAS call (merged branch)
+    # Record cumulative dry-mass added by nucleation / condensation / coagulation growth (aerosol dict
+    # keys nuc_mass_cum, cond_mass_cum, coag_growth_cum, kg per BOXVOL on the V0 basis). Off by default
+    # (numerics and outputs unchanged).
+    process_diagnostics: bool = False
+    # Where the diagnostics come from: "auto" (in-TOMAS counters if tomas_gas_substep is set, else the
+    # coupling-layer split), "split" (one TOMAS call per process) or "tomas" (merged tomas-jax counters).
+    diag_source: str = "auto"
 
     # --- aerosol -> photolysis (Phase 4) ---
     # Where the box aerosol sits in the TUV-x RT column when switches.aerosol_to_j is on. By DEFAULT
@@ -258,6 +279,20 @@ class CoupledScenario:
         if isinstance(self.tomas_coag_substeps, bool) or not isinstance(self.tomas_coag_substeps, int) \
                 or self.tomas_coag_substeps < 1:
             raise ValueError(f"tomas_coag_substeps must be an int >= 1, got {self.tomas_coag_substeps!r}")
+        if self.coag_solver not in COAG_SOLVERS:
+            raise ValueError(f"coag_solver must be one of {COAG_SOLVERS}, got {self.coag_solver!r}")
+        if self.tomas_gas_substep not in (None, "adaptive"):
+            raise ValueError(f"tomas_gas_substep must be None or 'adaptive', got {self.tomas_gas_substep!r}")
+        if not self.gas_substep_frac > 0.0:
+            raise ValueError(f"gas_substep_frac must be > 0, got {self.gas_substep_frac}")
+        if isinstance(self.gas_max_substeps, bool) or not isinstance(self.gas_max_substeps, int) \
+                or self.gas_max_substeps < 1:
+            raise ValueError(f"gas_max_substeps must be an int >= 1, got {self.gas_max_substeps!r}")
+        if self.diag_source not in DIAG_SOURCES:
+            raise ValueError(f"diag_source must be one of {DIAG_SOURCES}, got {self.diag_source!r}")
+        if self.process_diagnostics and self.tomas_gas_substep is not None and self.diag_source == "split":
+            raise ValueError("diag_source='split' cannot separate nucleation from condensation once "
+                             "TOMAS interleaves them (tomas_gas_substep set); use 'tomas' or 'auto'")
         if self.days < 1:
             raise ValueError(f"days must be >= 1, got {self.days}")
         if self.aerosol_thickness_km <= 0.0:
