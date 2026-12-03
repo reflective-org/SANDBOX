@@ -201,7 +201,7 @@ def main(tags, avg="600s", bin_avg="1h"):
                 tm, r = rates(f, AVG_S[avg])
                 x = tm / 3600.0 if row == 0 else tm / 86400.0
                 for key, name, col in PROCS:
-                    ax.plot(x, r[key], color=col, lw=1.8 if tag == tags[0] else 1.4,
+                    ax.plot(x, r[key] * 1e3, color=col, lw=1.8 if tag == tags[0] else 1.4,
                             ls=STYLE.get(tag, "-"),
                             label=name + (f" ({tag})" if len(tags) > 1 else ""))
             ax.set_yscale("log")
@@ -213,12 +213,12 @@ def main(tags, avg="600s", bin_avg="1h"):
             else:
                 ax.set_xlim(0, 10)
                 ax.set_xlabel("time since release (d)", color=INK2)
-            ax.set_ylim(1e-12, 1e-2)
+            ax.set_ylim(1e-9, 1e1)
             ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
             ax.tick_params(colors=INK2)
             for sp in ("top", "right"):
                 ax.spines[sp].set_visible(False)
-        axes[0].set_ylabel("plume mass rate (kg s$^{-1}$)", color=INK2)
+        axes[0].set_ylabel("plume mass rate (g s$^{-1}$)", color=INK2)
     h, lab = bot[0].get_legend_handles_labels()
     sub[1].legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
     fig.suptitle("C1 (across shear, Kz 0.01), 30N sabr220, V0 mwmean — process mass rates, "
