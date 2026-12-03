@@ -182,19 +182,20 @@ def main(tags, avg="600s", bin_avg="1h"):
         sys.exit(f"no run_coagdiag output under {ROOT}")
     sized = all(has_bins(find(tags[0], tok)) for tok, _ in CASES)
     fig = plt.figure(figsize=(13, 10.5) if sized else (13, 8.2), constrained_layout=True)
-    sub = fig.subfigures(2, 1, height_ratios=[2, 1] if sized else [1, 1])
+    sub = fig.subfigures(2, 1, height_ratios=[1, 2] if sized else [1, 1])
+    ts_sub = sub[0] if sized else sub[1]                    # sized: time series on top, histograms below
     if sized:
-        rows_top = sub[0].subplots(2, 3, sharex=True)
+        rows_top = sub[1].subplots(2, 3, sharex=True)
         for r in range(2):                                  # one y scale per row
             for ax in rows_top[r][1:]:
                 ax.sharey(rows_top[r][0])
         top = rows_top[0]
         hs = size_rows(rows_top, tags[0])
-        sub[0].legend(handles=hs, frameon=False, fontsize=8.5, loc="outside right upper")
+        sub[1].legend(handles=hs, frameon=False, fontsize=8.5, loc="outside right upper")
     else:
         top = sub[0].subplots(1, 3, sharey=True)
         print(f"[{tags[0]}] no per-bin cumulatives -- top row shows the first-day rates instead")
-    bot = sub[1].subplots(1, 3, sharey=True)
+    bot = ts_sub.subplots(1, 3, sharey=True)
     for row, axes in ((0, top), (1, bot)):
         if row == 0 and sized:
             continue
@@ -218,6 +219,8 @@ def main(tags, avg="600s", bin_avg="1h"):
             else:
                 ax.set_xlim(0, 10)
                 ax.set_xlabel("time since release (d)", color=INK2)
+                if sized:
+                    ax.set_title(title, color=INK, fontsize=11)
             ax.set_ylim(1e-9, 1e1)
             ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
             ax.tick_params(colors=INK2)
@@ -225,7 +228,7 @@ def main(tags, avg="600s", bin_avg="1h"):
                 ax.spines[sp].set_visible(False)
         axes[0].set_ylabel("plume mass rate (g s$^{-1}$)", color=INK2)
     h, lab = bot[0].get_legend_handles_labels()
-    sub[1].legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
+    ts_sub.legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
     fig.suptitle("C1 (across shear, Kz 0.01), 30N sabr220, V0 mwmean — process mass rates, "
                  + ", ".join(tags) + (f" ({avg} means)" if avg != "600s" else ""), color=INK, fontsize=11)
     out = os.path.join(ROOT, "coag_rates_" + "_vs_".join(tags) + ".png")
