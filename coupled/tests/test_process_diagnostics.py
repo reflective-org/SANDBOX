@@ -494,3 +494,23 @@ def test_summary_failed_and_ok_rows_share_columns(tmp_path):
         rows = list(csv.DictReader(open(p)))
         assert rows[1]["status"].startswith("FAILED") and rows[1]["wall_s"] == "nan"
         assert rows[1]["steps"] == "-1" and rows[0]["wall_s"] == "2.0"
+
+
+def test_run_coagdiag_ctrl_twins(tmp_path, monkeypatch):
+    """--ctrl: the paired no-injection twins of the three cases, flat under runs_coagdiag/<tag>_ctrl."""
+    from coupled.paper_ensemble import run_coagdiag as rc
+    from coupled.paper_ensemble import run_v2 as rv
+    monkeypatch.setattr(rv, "_OUT", str(tmp_path / "runs_v2"))
+    monkeypatch.setattr(rc, "_ROOT", str(tmp_path / "runs_coagdiag"))
+    for name in ("_OUT", "MICRO_SETTINGS", "SHARED_OUTPUT", "set_dir"):
+        monkeypatch.setattr(rv, name, getattr(rv, name))
+    monkeypatch.setattr(rv, "SETS", dict(rv.SETS))
+    monkeypatch.setattr(rc, "_SAVED", {})
+    cases = rc.configure("heun", ctrl=True)
+    d = tmp_path / "runs_coagdiag" / "heun_ctrl"
+    assert [c.case_id for c in cases] == [i + "__ctrl" for i in rc.EXPECTED_IDS]
+    assert all(c.kind == "ctrl" for c in cases)
+    assert [c.coag_kernel_scale for c in cases] == [1.0, 0.5, 2.0]
+    assert [rv.case_dir(rc.SET_NAME, c) for c in cases] == [str(d / c.case_id) for c in cases]
+    sc = rv.build_scenario(cases[0])
+    assert sc.coag_solver == "heun_adaptive" and sc.process_diagnostics is True

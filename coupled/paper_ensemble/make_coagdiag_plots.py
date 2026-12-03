@@ -44,6 +44,49 @@ INK, INK2 = "#1f1f1f", "#6b6b6b"
 AVG_S = {"600s": 600.0, "1h": 3600.0, "1d": 86400.0}
 BIN_PROCS = (("nuc_mass_bin_cum_kg", "nucleation"), ("cond_mass_bin_cum_kg", "condensation"),
              ("coag_gain_bin_cum_kg", "coagulation gain"), ("coag_loss_bin_cum_kg", "coagulation loss"))
+BIN_COLOR = {"nuc_mass_bin_cum_kg": "#257de0", "cond_mass_bin_cum_kg": "#f47230",   # validated 4-slot set
+             "coag_gain_bin_cum_kg": "#00b894", "coag_loss_bin_cum_kg": "#f2a600"}
+SIZE_DAYS = ((1, "-", "day 1"), (10, "--", "day 10"))      # day d = window [(d-1), d] x 86400 s
+
+
+def has_bins(path):
+    return path is not None and all(k in np.load(path).files for k, _ in BIN_PROCS)
+
+
+def day_mean_bin_rates(path, day):
+    """(dp_mid_um, {key: mean rate per dlog10Dp [kg/s] over day ``day``}) from the per-bin cumulatives."""
+    z = np.load(path)
+    t, dp = z["t"], z["dp_mid_um"]
+    a, b = (day - 1) * 86400.0, day * 86400.0
+    dlog = np.gradient(np.log10(dp))
+    out = {}
+    for key, _ in BIN_PROCS:
+        c = z[key]
+        ca = np.array([np.interp(a, t, c[:, k]) for k in range(c.shape[1])])
+        cb = np.array([np.interp(b, t, c[:, k]) for k in range(c.shape[1])])
+        r = (cb - ca) / (b - a) / dlog
+        out[key] = np.where(r > 0, r, np.nan)
+    return dp, out
+
+
+def size_row(axes, tag):
+    """Top row: per-bin mass-rate size distributions, day-1 and day-10 means, one panel per case."""
+    for ax, (token, title) in zip(axes, CASES):
+        f = find(tag, token)
+        for day, ls, dlab in SIZE_DAYS:
+            dp, r = day_mean_bin_rates(f, day)
+            for key, name in BIN_PROCS:
+                ax.plot(dp, r[key], drawstyle="steps-mid", color=BIN_COLOR[key], ls=ls, lw=1.6,
+                        label=f"{name}, {dlab}")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_title(title, color=INK, fontsize=11)
+        ax.set_xlabel("dry diameter (µm)", color=INK2)
+        ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
+        ax.tick_params(colors=INK2)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    axes[0].set_ylabel("mean mass rate, dM/dlog$_{10}$D$_p$ (kg s$^{-1}$)", color=INK2)
 
 
 def window_rates(t, cum, window):
@@ -79,8 +122,20 @@ def main(tags, avg="600s", bin_avg="1h"):
     tags = [t for t in tags if os.path.isdir(os.path.join(ROOT, t))]
     if not tags:
         sys.exit(f"no run_coagdiag output under {ROOT}")
-    fig, grid = plt.subplots(2, 3, figsize=(13, 7.4), sharey=True, constrained_layout=True)
-    for row, axes in enumerate(grid):
+    sized = all(has_bins(find(tags[0], tok)) for tok, _ in CASES)
+    fig = plt.figure(figsize=(13, 8.2), constrained_layout=True)
+    sub = fig.subfigures(2, 1, height_ratios=[1, 1])
+    top = sub[0].subplots(1, 3, sharey=True)
+    bot = sub[1].subplots(1, 3, sharey=True)
+    if sized:
+        size_row(top, tags[0])
+        h, lab = top[0].get_legend_handles_labels()
+        sub[0].legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
+    else:
+        print(f"[{tags[0]}] no per-bin cumulatives -- top row shows the first-day rates instead")
+    for row, axes in ((0, top), (1, bot)):
+        if row == 0 and sized:
+            continue
         for ax, (token, title) in zip(axes, CASES):
             for tag in tags:
                 f = find(tag, token)
@@ -107,14 +162,8 @@ def main(tags, avg="600s", bin_avg="1h"):
             for sp in ("top", "right"):
                 ax.spines[sp].set_visible(False)
         axes[0].set_ylabel("plume mass rate (kg s$^{-1}$)", color=INK2)
-    # direct labels on the first-day panel of the first case (contrast WARN -> visible labels)
-    tm, r = rates(find(tags[0], CASES[0][0]), AVG_S[avg])
-    for (key, name, col), (th, dy) in zip(PROCS, ((0.06, 8), (2.0, 8), (0.035, -14))):
-        i = int(np.argmin(np.abs(tm / 3600 - th)))
-        grid[0][0].annotate(name, (tm[i] / 3600, r[key][i]), xytext=(4, dy), textcoords="offset points",
-                            color=INK, fontsize=9)
-    h, lab = grid[0][0].get_legend_handles_labels()
-    fig.legend(h, lab, frameon=False, fontsize=9, loc="outside lower center", ncol=len(lab) if len(lab) <= 6 else 6)
+    h, lab = bot[0].get_legend_handles_labels()
+    sub[1].legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
     fig.suptitle("C1 (across shear, Kz 0.01), 30N sabr220, V0 mwmean — process mass rates, "
                  + ", ".join(tags) + (f" ({avg} means)" if avg != "600s" else ""), color=INK, fontsize=11)
     out = os.path.join(ROOT, "coag_rates_" + "_vs_".join(tags) + ".png")
@@ -179,13 +228,94 @@ def bin_figure(tags, avg):
         print(out)
 
 
+F17_STYLE = {"euler": "-", "euler_totals_only": "-", "heun": (0, (5.0, 2.5)), "heun_gas": (0, (1.2, 1.6)),
+             "heun_gas_relaxed": (0, (6.0, 2.0, 1.2, 2.0))}
+
+
+def fig_f17_coag(tags, norm="box"):
+    """Paper f17's coagulation row (make_4paper_plots.fig_totals) for the run_coagdiag cases: wet surface
+    area (left) and total particle number (right) vs time for coag kernel x0.5/x1/x2 (C1 only, mwmean,
+    30N sabr220), paper level colours; run_coagdiag tags differ by line style. ``norm`` as in fig_totals:
+    "box" (grey = background SA at t = 0), "per_particle_H2SO4" (plume (run - control) per plume
+    particulate H2SO4, L33; needs runs_coagdiag/<tag>_ctrl) or "per_total_H2SO4" (box per all particulate
+    H2SO4; grey = the x1 no-injection control's, when present). Uses fig_totals' own _totals_series."""
+    from matplotlib.lines import Line2D
+    from coupled.paper_ensemble import make_4paper_plots as p4
+    p4._paper_style()
+    levels, cols = (0.5, 1.0, 2.0), p4.LEVEL_COLORS[3]
+    tokens = ("cg0p5", "cg1", "cg2")
+    fig, axs = plt.subplots(1, 2, figsize=(p4.TOT_SIZE[0], 2.1), sharex=True, layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.04, h_pad=0.03, wspace=0.06)
+    late, drawn, ref = [], [], None
+    for tag in tags:
+        for token, lev, col in zip(tokens, levels, cols):
+            run, ctrl = find(tag, token), find(tag + "_ctrl", token)
+            if run is None or (norm == "per_particle_H2SO4" and ctrl is None):
+                print(f"  [{tag}/{token}] skipped for {norm}: "
+                      + ("no run" if run is None else f"no control in runs_coagdiag/{tag}_ctrl"))
+                continue
+            t, sa, n = p4._totals_series(run, ctrl or run, norm)
+            ls = F17_STYLE.get(tag, "-")
+            axs[0].semilogy(t, sa, color=col, ls=ls, lw=1.2)
+            axs[1].semilogy(t, np.maximum(n, 1e-3), color=col, ls=ls, lw=1.2)
+            late.append((sa[t > 0.25], n[t > 0.25]))
+            if tag not in drawn:
+                drawn.append(tag)
+            if ref is None and token == "cg1":
+                ref = (run, ctrl)
+    if not late:
+        plt.close(fig)
+        print(f"  f17 {norm}: nothing to draw")
+        return
+    if norm == "box":
+        with np.load(ref[0] if ref else run, allow_pickle=False) as z:
+            axs[0].axhline(float(z["SA"][0]), color=p4.REF_GREY, lw=1.2, zorder=1)
+    elif norm == "per_total_H2SO4" and ref and ref[1]:
+        tc, sac, _ = p4._totals_series(ref[1], ref[1], norm)
+        axs[0].semilogy(tc, sac, color=p4.REF_GREY, lw=1.2, zorder=1)
+    hs = [Line2D([], [], color=c, lw=1.6, label=f"× {lev:g}") for lev, c in zip(levels, cols)]
+    legend_at = (dict(loc="lower left", bbox_to_anchor=(0.12, 0.12)) if norm == "box"
+                 else dict(loc="upper right"))
+    axs[0].legend(handles=hs, title="coagulation", fontsize=7.5, title_fontsize=8, alignment="left",
+                  labelspacing=0.15, handlelength=2.0, **legend_at)
+    axs[0].set_ylabel(p4.TOTAL_NORM[norm][0], fontsize=8)
+    axs[1].set_ylabel(p4.TOTAL_NORM[norm][1], fontsize=8)
+    if norm == "box":
+        axs[0].set_ylim(bottom=1e-1)
+        axs[1].set_ylim(bottom=1e3)
+    else:                                  # as fig_totals: range from t > 6 h (early hours divide by ~0)
+        for c in (0, 1):
+            v = np.concatenate([x[c][np.isfinite(x[c]) & (x[c] > 0)] for x in late])
+            axs[c].set_ylim(v.min() / 2, v.max() * 2)
+    for ax in axs:
+        p4._days_axis(ax)
+        ax.grid(True, color=p4.GRIDC, lw=0.5)
+        ax.set_xlabel("day", labelpad=0)
+    key = [Line2D([], [], color=p4.REF_GREY, lw=1.6, ls=F17_STYLE.get(t, "-"),
+                  label=f"across shear (Med K$_\\mathregular{{z}}$), {t}") for t in drawn]
+    if norm == "box":
+        key.append(Line2D([], [], color=p4.REF_GREY, lw=1.2, label="background SA"))
+    elif norm == "per_total_H2SO4" and ref and ref[1]:
+        key.append(Line2D([], [], color=p4.REF_GREY, lw=1.2, label="no-injection control"))
+    if norm in p4.TOTAL_NOTE:
+        key.append(Line2D([], [], lw=0, label="per mass: " + p4.TOTAL_NOTE[norm]))
+    fig.legend(handles=key, loc="outside upper center", ncols=len(key), fontsize=7.5, frameon=False,
+               handlelength=2.6, columnspacing=1.4)
+    p4._save(fig, "f17_coag_" + "_vs_".join(drawn) + ("" if norm == "box" else f"_{norm}"), out=ROOT)
+
 def _cli():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("tags", nargs="*", help=f"run_coagdiag tags (default {' '.join(TAGS)})")
+    ap.add_argument("--f17", action="store_true", help="only the paper-f17 coagulation-row figure")
     ap.add_argument("--avg", choices=sorted(AVG_S), default=None,
                     help="averaging window (default 600s for the rate lines, 1h for the heatmaps)")
     a = ap.parse_args()
-    main(a.tags or list(TAGS), a.avg or "600s", a.avg or "1h")
+    tags = [t for t in (a.tags or list(TAGS)) if os.path.isdir(os.path.join(ROOT, t))]
+    if a.f17:
+        for norm in ("box", "per_total_H2SO4", "per_particle_H2SO4"):
+            fig_f17_coag([t for t in tags if not t.endswith("_ctrl")], norm)
+        return
+    main(tags, a.avg or "600s", a.avg or "1h")
 
 
 if __name__ == "__main__":

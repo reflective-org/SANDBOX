@@ -19,7 +19,11 @@ Output is one FLAT directory per tag, ``runs_coagdiag/<tag>/<case_id>/state.npz`
 output tree (``runs_v2``) is never touched, and the override settings are recorded in each state.npz's
 ``micro_settings`` so the resume / stale logic works inside the tree.
 
-Run (from SANDBOX/):  python -m coupled.paper_ensemble.run_coagdiag <tag> [n_proc]   (default 3)
+No-injection controls (``--ctrl``): the ``run_v2.paired_control`` twin of each case (same dilution case
+and microphysics, background SO2 only), run with the same tag settings into ``runs_coagdiag/<tag>_ctrl/``
+-- the per-plume normalisation (L33: run - control) needs a control made with the same TOMAS numerics.
+
+Run (from SANDBOX/):  python -m coupled.paper_ensemble.run_coagdiag <tag> [n_proc] [--ctrl]   (default 3)
 Re-launching resumes (finished cases are skipped). Workers are thread-pinned ``serve`` subprocesses
 fed by launch_v2's work queue.
 """
@@ -53,8 +57,8 @@ TAGS = {
 _SAVED = {}
 
 
-def out_dir(tag):
-    return os.path.join(_ROOT, tag)
+def out_dir(tag, ctrl=False):
+    return os.path.join(_ROOT, tag + ("_ctrl" if ctrl else ""))
 
 
 def _check_tag(tag):
@@ -73,15 +77,20 @@ def ens_cases():
     return cases
 
 
-def configure(tag):
+def ctrl_cases():
+    """The no-injection twins of the three cases (run_v2.paired_control)."""
+    return [run_v2.paired_control(c) for c in ens_cases()]
+
+
+def configure(tag, ctrl=False):
     """Point run_v2 at runs_coagdiag/<tag> (flat), with the tag's settings in MICRO_SETTINGS (so they
     reach the scenario, the manifest and each state.npz's ``micro_settings``). Returns the 3 cases."""
     _check_tag(tag)
-    cases = ens_cases()                    # before the patches: reads the real 'ens' set
+    cases = ctrl_cases() if ctrl else ens_cases()   # before the patches: reads the real 'ens' set
     for name in ("_OUT", "MICRO_SETTINGS", "SHARED_OUTPUT", "set_dir"):
         _SAVED.setdefault(name, getattr(run_v2, name))
     base_settings = _SAVED["MICRO_SETTINGS"]
-    run_v2._OUT = out_dir(tag)
+    run_v2._OUT = out_dir(tag, ctrl)
     run_v2.MICRO_SETTINGS = {**base_settings, **TAGS[tag]}
     run_v2.SHARED_OUTPUT = {}              # the three ens members must NOT go to the base dir
     run_v2.set_dir = lambda set_name: run_v2._OUT          # flat: <tag>/<case_id>/state.npz
@@ -99,8 +108,8 @@ def unconfigure():
     run_v2.set_ids.cache_clear()
 
 
-def run(tag, n_proc=3):
-    cases = configure(tag)
+def run(tag, n_proc=3, ctrl=False):
+    cases = configure(tag, ctrl)
     sdir = run_v2.set_dir(SET_NAME)
     os.makedirs(sdir, exist_ok=True)
     path, _ = run_v2.write_manifest(SET_NAME, cases)
@@ -108,10 +117,11 @@ def run(tag, n_proc=3):
     env = dict(os.environ, **launch_v2._PIN)
     n_proc = max(1, min(int(n_proc), len(todo) or 1))
     t0 = time.time()
-    print(f"[coagdiag/{tag}] {len(todo)} of {len(cases)} cases to run on {n_proc} workers "
+    print(f"[coagdiag/{tag}{'_ctrl' if ctrl else ''}] {len(todo)} of {len(cases)} cases to run on {n_proc} workers "
           f"(pinned 1 thread/proc); settings {run_v2.micro_settings_json()}; manifest {path}", flush=True)
     if todo:
-        cmd = lambda k: [sys.executable, "-m", "coupled.paper_ensemble.run_coagdiag", "serve", tag, str(k)]
+        cmd = lambda k: [sys.executable, "-m", "coupled.paper_ensemble.run_coagdiag", "serve", tag, str(k)] \
+            + (["--ctrl"] if ctrl else [])
         launch_v2.run_queue(todo, n_proc, lambda k: launch_v2.ServeWorker(
             SET_NAME, k, env, t0, cmd=cmd(k)))
     run_v2.write_manifest(SET_NAME, cases)
@@ -121,19 +131,21 @@ def run(tag, n_proc=3):
           f"-> {os.path.join(sdir, 'summary.csv')}", flush=True)
 
 
-def serve(tag, worker):
+def serve(tag, worker, ctrl=False):
     """Work-queue worker: the same configuration, then ``run_v2.serve`` on the pseudo-set."""
-    cases = configure(tag)
+    cases = configure(tag, ctrl)
     run_v2.serve(SET_NAME, cases, worker)
 
 
 def main(argv):
+    ctrl = "--ctrl" in argv
+    argv = [a for a in argv if a != "--ctrl"]
     if len(argv) >= 3 and argv[0] == "serve":
-        serve(argv[1], int(argv[2]))
+        serve(argv[1], int(argv[2]), ctrl)
         return
     if not argv or len(argv) > 2:
         raise SystemExit(__doc__)
-    run(argv[0], int(argv[1]) if len(argv) > 1 else 3)
+    run(argv[0], int(argv[1]) if len(argv) > 1 else 3, ctrl)
 
 
 if __name__ == "__main__":
