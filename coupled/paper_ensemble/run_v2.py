@@ -647,6 +647,9 @@ def run_one(set_name, spec):
     for k in PROCESS_DIAG_KEYS:
         if k in aero:
             proc_diag[f"{k}_kg"] = aero[k] * (V0_CM3[spec.v0] / BOXVOL_CM3)
+    for k in PROCESS_BIN_KEYS:                         # per-bin cumulatives (n_t, nbins), same indices
+        if k in aero:
+            proc_diag[f"{k}_kg"] = aero[k] * (V0_CM3[spec.v0] / BOXVOL_CM3)
     for k in TOMAS_COUNTER_KEYS:                       # in-TOMAS sub-step counters (cumulative)
         if k in aero:
             proc_diag[k] = aero[k]
@@ -674,13 +677,18 @@ def run_one(set_name, spec):
                 N_max=float(sd["n_cm3"].sum(axis=1).max()), SA_max=float(np.nanmax(aero["SA"])),
                 sulfate_end=float(aero["particulate_S"][-1]),
                 so2_chem_loss_cum_end=float(aero["so2_chem_loss_cum"][-1]),
-                **{f"{k}_end": float(v[-1]) for k, v in proc_diag.items() if k.endswith("_cum_kg")},
-                **{f"{k}_end": float(v[-1]) for k, v in proc_diag.items() if k in TOMAS_COUNTER_KEYS},
+                # every optional column ALWAYS present (NaN when absent) so ok and FAILED rows share columns
+                **{f"{k}_kg_end": float(proc_diag[f"{k}_kg"][-1]) if f"{k}_kg" in proc_diag else float("nan")
+                   for k in PROCESS_DIAG_KEYS},
+                **{f"{k}_end": float(proc_diag[k][-1]) if k in proc_diag else float("nan")
+                   for k in TOMAS_COUNTER_KEYS},
                 wall_s=time.time() - t0)
 
 
 #: optional state.npz series from ``process_diagnostics`` (aerosol-dict names; saved as ``<name>_kg``)
 PROCESS_DIAG_KEYS = ("nuc_mass_cum", "cond_mass_cum", "coag_growth_cum")
+#: optional per-bin cumulative series, shape (n_t, nbins) (saved as ``<name>_kg``; not in the summary)
+PROCESS_BIN_KEYS = ("nuc_mass_bin_cum", "cond_mass_bin_cum", "coag_gain_bin_cum", "coag_loss_bin_cum")
 #: in-TOMAS adaptive sub-step counters (cumulative; present with process_diagnostics + tomas_gas_substep)
 TOMAS_COUNTER_KEYS = ("tomas_n_sub", "tomas_n_coag", "tomas_hit_cap")
 
@@ -693,9 +701,16 @@ _SUMMARY_NAN = dict(steps=-1, t_end_d=float("nan"), early_stopped="", SO2_end_pp
 
 
 def _append_summary(row, path):
-    exists = os.path.exists(path)
+    """Append ``row`` to the CSV at ``path``. An existing file keeps its header: the row is aligned to it by
+    column name (missing columns blank, columns the header lacks dropped), so a FAILED row can never
+    shift values into the wrong columns."""
+    exists = os.path.exists(path) and os.path.getsize(path) > 0
+    fieldnames = list(row)
+    if exists:
+        with open(path, newline="") as f:
+            fieldnames = next(csv.reader(f), None) or fieldnames
     with open(path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(row))
+        w = csv.DictWriter(f, fieldnames=fieldnames, restval="", extrasaction="ignore")
         if not exists:
             w.writeheader()
         w.writerow(row)

@@ -201,6 +201,11 @@ DIAG_MASS_KEYS = ("nuc_kg", "cond_kg", "coag_growth_kg")
 #: Extra per-call counters of the in-TOMAS adaptive gas sub-stepping: summed over calls (counts) / OR-ed.
 DIAG_COUNT_KEYS = ("n_sub", "n_coag")
 DIAG_ANY_KEYS = ("hit_cap",)
+#: Optional BIN-RESOLVED per-call arrays [kg dry mass per bin, shape (nbins,)]: nucleation and
+#: condensation (signed) and the positive / negative parts of the per-bin coagulation change. The
+#: scalars ``nuc_kg``, ``cond_kg``, ``coag_growth_kg`` equal the sums of these (``coag_growth_kg ==
+#: sum(coag_gain_bin_kg)``).
+DIAG_BIN_KEYS = ("nuc_bin_kg", "cond_bin_kg", "coag_gain_bin_kg", "coag_loss_bin_kg")
 
 _DRY_COLS = np.array([c != SRTH2O for c in range(tcfg.ICOMP)])   # static dry-species column mask
 
@@ -272,7 +277,18 @@ def make_microphysics_step(switches, ion_pair_rate=0.0, coag_kernel_scale=1.0, w
     ``gas_substep``; the info dict then also carries the sub-step counters); "split" = one
     ``make_step((p,), jit=False)`` per active process composed in ``_PROCESS_ORDER`` inside ONE
     ``jax.jit`` with dry mass differenced between processes (identical numerics to the combined step,
-    needs no tomas-jax support); "auto" = "tomas" if ``gas_substep`` else "split"."""
+    needs no tomas-jax support); "auto" = "tomas" if ``gas_substep`` else "split".
+
+    BIN-RESOLVED diagnostics (``DIAG_BIN_KEYS``, per-bin kg dry mass over the call): the "split" step
+    computes them (nuc/cond = per-bin dry-mass change across that process, signed; coag gain/loss =
+    max(dM,0) / max(-dM,0) of the coagulation change) and has the attribute ``bin_resolved = True``.
+    It accepts an optional ``acc=`` dict of running accumulator arrays (one per key): the per-call
+    arrays are then added to it INSIDE the one jit and only the updated accumulator is returned, as
+    ``info["acc"]`` (no per-call arrays, no extra dispatch or device->host transfer); the caller keeps
+    the previous accumulator when it rejects the step. Without ``acc`` the per-call arrays are in
+    ``info``. In-TOMAS ("tomas") contract: IF tomas-jax's info dict contains any of ``DIAG_BIN_KEYS``
+    they are passed through (and ``micro_consume`` sums them over accepted steps); otherwise the
+    per-bin keys are simply absent and only the scalars are available."""
     procs = active_processes(switches)
     if not procs:
         return None
@@ -300,7 +316,7 @@ def make_microphysics_step(switches, ion_pair_rate=0.0, coag_kernel_scale=1.0, w
 
     if source == "tomas":
         step = make_step(procs, **common, **extra)
-        keep = DIAG_MASS_KEYS + DIAG_COUNT_KEYS + DIAG_ANY_KEYS
+        keep = DIAG_MASS_KEYS + DIAG_COUNT_KEYS + DIAG_ANY_KEYS + DIAG_BIN_KEYS
 
         def step_fn(*args, **kwargs):
             Nk, Mk, Gc, info = step(*args, fion=fion, coag_kernel_scale=coag_scale,
@@ -310,20 +326,30 @@ def make_microphysics_step(switches, ion_pair_rate=0.0, coag_kernel_scale=1.0, w
 
     singles = {p: make_step((p,), jit=False, **common, **extra) for p in procs}
 
+    dry = jnp.asarray(_DRY_COLS)[None, :]
+
     @jax.jit
-    def step_fn_split(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, **kwargs):
+    def step_fn_split(Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, acc=None, **kwargs):
         kw = dict(fion=fion, coag_kernel_scale=coag_scale, nuc_org_mass_frac=org_frac, **kwargs)
-        zero = jnp.zeros((), dtype=jnp.float64)
-        info = {k: zero for k in DIAG_MASS_KEYS}
+        zeros = jnp.zeros(Nk.shape, dtype=jnp.float64)
+        arr = {k: zeros for k in DIAG_BIN_KEYS}
         for p in procs:                                   # _PROCESS_ORDER (active_processes keeps it)
             Mk_pre = Mk
             Nk, Mk, Gc = singles[p](Nk, Mk, Gc, xk, temp, pres, boxvol, rh, alpha, dt, **kw)
+            dM = jnp.where(dry, Mk - Mk_pre, 0.0).sum(axis=1)       # per-bin dry-mass change
             if p == "coagulation":
-                dM = jnp.where(jnp.asarray(_DRY_COLS)[None, :], Mk - Mk_pre, 0.0).sum(axis=1)
-                info["coag_growth_kg"] = jnp.sum(jnp.maximum(dM, 0.0))
+                arr["coag_gain_bin_kg"] = jnp.maximum(dM, 0.0)
+                arr["coag_loss_bin_kg"] = jnp.maximum(-dM, 0.0)
             elif p == "nucleation":
-                info["nuc_kg"] = _dry_mass(Mk) - _dry_mass(Mk_pre)
+                arr["nuc_bin_kg"] = dM
             elif p == "condensation":
-                info["cond_kg"] = _dry_mass(Mk) - _dry_mass(Mk_pre)
+                arr["cond_bin_kg"] = dM
+        info = {"nuc_kg": arr["nuc_bin_kg"].sum(), "cond_kg": arr["cond_bin_kg"].sum(),
+                "coag_growth_kg": arr["coag_gain_bin_kg"].sum()}
+        if acc is None:
+            info.update(arr)
+        else:
+            info["acc"] = {k: acc[k] + arr[k] for k in DIAG_BIN_KEYS}
         return Nk, Mk, Gc, info
+    step_fn_split.bin_resolved = True
     return step_fn_split

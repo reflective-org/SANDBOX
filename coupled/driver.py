@@ -47,7 +47,7 @@ import numpy as np
 
 # model_bridge puts gas_phase_chemistry on sys.path (interim; see DEFERRED) -- import it first.
 from .model_bridge import initial_state, to_model_config
-from .tomas_bridge import (DIAG_ANY_KEYS, DIAG_MASS_KEYS, DIAG_COUNT_KEYS,
+from .tomas_bridge import (DIAG_ANY_KEYS, DIAG_BIN_KEYS, DIAG_MASS_KEYS, DIAG_COUNT_KEYS,
                            initial_tomas_state, make_microphysics_step, SRTSO4,
                            BOXVOL_CM3, MW_H2SO4, particle_sulfate_mw)
 from .aerosol_props import het_inputs
@@ -213,6 +213,14 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
     device->host transfer as the finite flag, so there is no extra sync. A dict (rather than an extra
     return value) keeps the 4-tuple return that every caller unpacks.
 
+    BIN-RESOLVED counters: with a ``bin_resolved`` step (the split diagnostics) the running per-bin
+    accumulator is passed INTO the step (``acc=``) and the updated one comes back in ``info["acc"]``;
+    it is rebound only for an accepted step (a rejected one keeps the previous reference -- no
+    transfer). A step that instead returns per-bin arrays in ``info`` (``DIAG_BIN_KEYS``; the in-TOMAS
+    path, when tomas-jax provides them) has them added on device over accepted steps. Either way
+    ``diag["bins"]`` (dict key -> device array over bins) is set, when per-bin data exist, and is
+    transferred to host once per call by the caller.
+
     Shared verbatim by the JAX driver (``sol.evaluate``) and the NumPy mirror (SciPy ``sol.sol``) so the
     two-level stepping is identical across backends. Returns ``(tstate, removal_kg, next_dt, n_micro)``.
     """
@@ -234,6 +242,10 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
     frac_nuc = 0.0
     nuc_noted = False
     diag_acc = None if diag is None else {}
+    bin_acc = None                                 # per-bin accumulators (dict of device arrays)
+    bin_in = diag is not None and getattr(tomas_step, 'bin_resolved', False)
+    if bin_in:
+        bin_acc = {k: jnp.zeros(Nk.shape, dtype=jnp.float64) for k in DIAG_BIN_KEYS}
     while t < t1 - 1e-9:
         dt = min(dt, t1 - t)
         t_end = t + dt
@@ -249,14 +261,15 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
         env_hand = env_h2so4_conc(t + 0.5 * dt) if mid else env_end
         avail_kg = max(conc_to_mass(env_hand, BOXVOL_CM3, MW_H2SO4) - removal_kg, 0.0)
         Gc_in = Gc.at[SRTSO4].set(avail_kg)
+        _akw = {"acc": bin_acc} if bin_in else {}
         _out = tomas_step(Nk, Mk, Gc_in, tstate.xk, tstate.temp, tstate.pres,
-                          tstate.boxvol, tstate.rh, tstate.alpha, float(dt), fn_scale=nuc_scale)
+                          tstate.boxvol, tstate.rh, tstate.alpha, float(dt), fn_scale=nuc_scale, **_akw)
         if diag is None:
             Nk2, Mk2, Gc2 = _out
             _dkeys, _dvals = (), ()
         else:
             Nk2, Mk2, Gc2, _info = _out
-            _dkeys = tuple(sorted(_info))
+            _dkeys = tuple(sorted(k for k in _info if k != "acc" and k not in DIAG_BIN_KEYS))
             _dvals = tuple(_info[k] for k in _dkeys)
         # ONE device->host transfer for the two scalars the loop needs (finite flag + leftover H2SO4),
         # instead of ~4 separate .item() syncs -- the per-step sync/dispatch was ~40 ms (vs ~1.6 ms for
@@ -306,6 +319,14 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
                   f"accepting -- microphysics finite but the gas->TOMAS coupling is under-resolved "
                   f"here. Lower micro_floor_s for a tighter split.")
         Nk, Mk, Gc = Nk2, Mk2, Gc2                                    # accept
+        if diag is not None:                                          # per-bin: accepted steps only
+            if bin_in:
+                bin_acc = _info["acc"]
+            else:
+                for _k in DIAG_BIN_KEYS:
+                    if _k in _info:
+                        bin_acc = {} if bin_acc is None else bin_acc
+                        bin_acc[_k] = bin_acc[_k] + _info[_k] if _k in bin_acc else _info[_k]
         for _k, _v in _dhost.items():                                 # diagnostics: accepted steps only
             diag_acc[_k] = max(diag_acc.get(_k, 0.0), _v) if _k in DIAG_ANY_KEYS \
                 else diag_acc.get(_k, 0.0) + _v
@@ -321,6 +342,8 @@ def micro_consume(env_h2so4_conc, t0, t1, tstate, tomas_step, nuc_scale, eps, fl
             dt = min(dt * 2.0, cap)                                   # relax: both comfortably under
     if diag is not None:
         diag.update(diag_acc)
+        if bin_acc:
+            diag["bins"] = bin_acc
     return tstate._replace(Nk=Nk, Mk=Mk, Gc=Gc), removal_kg, max(dt, floor), n_micro
 
 
@@ -606,6 +629,7 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
     _dcum = {k: 0.0 for k in (*DIAG_MASS_KEYS, *DIAG_COUNT_KEYS)}   # kg per BOXVOL on the V0 basis / counts
     _dany = {"hit_cap": 0.0}
     _diag_rows = [(0.0, 0.0, 0.0)]
+    _bcum, _brows = {}, {}      # per-bin cumulatives (V0 basis) and their per-output rows, by DIAG_BIN_KEYS
     _gas_rows = [(0.0, 0.0, 0.0)]
     budget_list = [(so2_loss_cum, vr_applied)]
     nk_list, dp_list = ([_sizedist_record()[0]], [_sizedist_record()[1]]) if (
@@ -693,6 +717,12 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
                 for _k in DIAG_COUNT_KEYS:
                     _dcum[_k] += _dint.get(_k, 0.0)
                 _dany["hit_cap"] = max(_dany["hit_cap"], _dint.get("hit_cap", 0.0))
+                for _k, _v in _dint.get("bins", {}).items():          # one host transfer per interval
+                    _v = np.asarray(_v, dtype=float)
+                    if _k not in _bcum:                               # first appearance: zero history
+                        _bcum[_k] = np.zeros_like(_v)
+                        _brows[_k] = [np.zeros_like(_v) for _ in _diag_rows]
+                    _bcum[_k] = _bcum[_k] + _v * vr_applied
             yc = yc_end
             env_end_kg = conc_to_mass(float(env_grid[-1]), BOXVOL_CM3, MW_H2SO4)   # envelope(t1)
             yc = yc.at[h2so4_idx].set(
@@ -753,6 +783,8 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
         if diag_on:
             _diag_rows.append(tuple(_dcum[k] for k in DIAG_MASS_KEYS))
             _gas_rows.append((_dcum["n_sub"], _dcum["n_coag"], _dany["hit_cap"]))
+            for _k in _bcum:
+                _brows[_k].append(_bcum[_k].copy())
         if nk_list is not None:
             nk, dp = _sizedist_record()
             nk_list.append(nk)
@@ -775,6 +807,10 @@ def run_coupled(scenario, return_aerosol=False, return_state=False, return_size_
         if diag_on:   # cumulative dry mass by process [kg per BOXVOL, V0 basis]
             d = np.asarray(_diag_rows)
             out[-1].update({"nuc_mass_cum": d[:, 0], "cond_mass_cum": d[:, 1], "coag_growth_cum": d[:, 2]})
+            for _k, _name in zip(DIAG_BIN_KEYS, ("nuc_mass_bin_cum", "cond_mass_bin_cum",
+                                                 "coag_gain_bin_cum", "coag_loss_bin_cum")):
+                if _k in _brows:                          # per-bin cumulative [kg/BOXVOL, V0], (n_t, nbins)
+                    out[-1][_name] = np.asarray(_brows[_k])
             if scenario.tomas_gas_substep is not None:   # in-TOMAS sub-step counters (cumulative)
                 g = np.asarray(_gas_rows)
                 out[-1].update({"tomas_n_sub": g[:, 0], "tomas_n_coag": g[:, 1], "tomas_hit_cap": g[:, 2]})
