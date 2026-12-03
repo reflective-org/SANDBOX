@@ -285,6 +285,13 @@ def main(tags, avg="600s", bin_avg="1h"):
     bin_figure(tags, bin_avg)
 
 
+#: Heatmap cells more than this many decades below the row maximum are masked. Bins at the TOMAS
+#: number floor (1e-11 cm-3; every bin > ~3 um here) are topped back up to that floor at each call,
+#: and the tiny mass this adds (~7.5 decades below the max) is credited to whichever process ran --
+#: e.g. "nucleation" into > 3 um bins. Real tails (1-3 um condensation) sit ~4-5 decades down.
+BIN_DECADES = 6.0
+
+
 def bin_figure(tags, avg):
     """Per-bin process-rate heatmaps (rows = processes, columns = cases) for each tag that has them."""
     for tag in tags:
@@ -310,12 +317,13 @@ def bin_figure(tags, avg):
                 vmin, vmax = -20.0, -10.0
             else:
                 vmax = float(np.log10(pos.max()))
-                vmin = max(float(np.log10(pos.min())), vmax - 8.0)       # at most 8 decades shown
+                vmin = vmax - BIN_DECADES          # below this: masked (see BIN_DECADES)
             im = None
             for col, ((tm, dp, r), (_, title)) in enumerate(zip(data, CASES)):
                 ax = grid[row][col]
                 rate = r[key]
                 z = np.where(rate > 0, np.log10(np.where(rate > 0, rate, 1.0)), np.nan)
+                z = np.where(z >= vmin, z, np.nan)
                 edges_t = np.concatenate([[0.0], tm + 0.5 * np.median(np.diff(tm))]) if len(tm) > 1 \
                     else np.array([0.0, 2 * tm[0]])
                 lg = np.log10(dp)
@@ -335,7 +343,7 @@ def bin_figure(tags, avg):
             cb.set_label("log$_{10}$ rate per bin (kg s$^{-1}$)", color=INK2)
             cb.ax.tick_params(colors=INK2)
         fig.suptitle(f"C1, 30N sabr220, V0 mwmean — per-bin process mass rates, {tag}, {avg} means "
-                     f"(non-positive masked)", color=INK, fontsize=11)
+                     f"(masked: ≤ 0 or > {BIN_DECADES:g} decades below each row's max)", color=INK, fontsize=11)
         out = os.path.join(ROOT, f"coag_bin_rates_{tag}.png")
         fig.savefig(out, dpi=150)
         print(out)
