@@ -79,11 +79,14 @@ SIZE_FILL = {"peak": dict(alpha=0.30, hatch=None, ls="-"), "night": dict(alpha=0
 RELEASE_LOCAL_H = 6.0      # run_v2: 06:00 local release at lon 0 (local time = UTC)
 
 
-def peak_and_night_hours(path):
+def peak_and_night_hours(path, day=None):
     """(i_peak, i_night) indices of hourly windows (aligned to t = 0): the hour with the largest
-    nucleation mass rate over the run, and 00:00-01:00 local on the night after it."""
+    nucleation mass rate over the run (or within run day ``day``, i.e. t in [day-1, day) d), and
+    00:00-01:00 local on the night after it."""
     z = np.load(path)
     tm, r = window_rates(z["t"], z["nuc_mass_cum_kg"], 3600.0)
+    if day is not None:
+        r = np.where((tm >= (day - 1) * 86400.0) & (tm < day * 86400.0), r, np.nan)
     ip = int(np.nanargmax(r))
     local_end = RELEASE_LOCAL_H + ip + 1.0                         # local hour at the end of the peak window
     i_n = ip + 1 + int(np.ceil((24.0 - local_end % 24.0) % 24.0))   # first window starting at local 00:00
@@ -109,7 +112,7 @@ def _stack(ax, dp, ys, cols):
             lo[:] = hi
 
 
-def size_rows(rows, tag):
+def size_rows(rows, tag, day=None):
     """Two rows of per-bin mass-rate size distributions (linear dM/dlog10Dp, g/s), stacked nucleation +
     condensation + coagulation gain: row 0 = the hourly mean at the hour of peak nucleation, row 1 = the
     following local-midnight hour; one panel per case. Returns legend handles."""
@@ -121,7 +124,7 @@ def size_rows(rows, tag):
         z = np.load(f)
         dp = z["dp_mid_um"]
         dlog = np.gradient(np.log10(dp))
-        hours = peak_and_night_hours(f)
+        hours = peak_and_night_hours(f, day)
         rates_h = {k: window_rates(z["t"], z[k], 3600.0)[1] for k in SIZE_PROCS}
         for r, (which, i) in enumerate(zip(("peak nucleation", "night"), hours)):
             ax = rows[r][c]
@@ -222,9 +225,9 @@ def rate_diff_figure(tags, avg="1h", floor=1e-3):
     print(out)
 
 
-def main(tags, avg="600s", bin_avg="1h"):
+def main(tags, avg="600s", bin_avg="1h", day=None):
     tags = [t for t in tags if os.path.isdir(os.path.join(ROOT, t))]
-    if len(tags) > 1:
+    if len(tags) > 1 and day is None:
         rate_diff_figure(tags)
     if not tags:
         sys.exit(f"no run_coagdiag output under {ROOT}")
@@ -238,7 +241,7 @@ def main(tags, avg="600s", bin_avg="1h"):
             for ax in rows_top[r][1:]:
                 ax.sharey(rows_top[r][0])
         top = rows_top[0]
-        hs = size_rows(rows_top, tags[0])
+        hs = size_rows(rows_top, tags[0], day)
         sub[1].legend(handles=hs, frameon=False, fontsize=8.5, loc="outside right upper")
     else:
         top = sub[0].subplots(1, 3, sharey=True)
@@ -279,10 +282,11 @@ def main(tags, avg="600s", bin_avg="1h"):
     ts_sub.legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
     fig.suptitle("C1 (across shear, Kz 0.01), 30N sabr220, V0 mwmean — process mass rates, "
                  + ", ".join(tags) + (f" ({avg} means)" if avg != "600s" else ""), color=INK, fontsize=11)
-    out = os.path.join(ROOT, "coag_rates_" + "_vs_".join(tags) + ".png")
+    out = os.path.join(ROOT, "coag_rates_" + "_vs_".join(tags) + (f"_day{day}" if day else "") + ".png")
     fig.savefig(out, dpi=150)
     print(out)
-    bin_figure(tags, bin_avg)
+    if day is None:
+        bin_figure(tags, bin_avg)
 
 
 #: Heatmap cells more than this many decades below the row maximum are masked. Bins at the TOMAS
@@ -431,6 +435,8 @@ def fig_f17_coag(tags, norm="box"):
 def _cli():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("tags", nargs="*", help=f"run_coagdiag tags (default {' '.join(TAGS)})")
+    ap.add_argument("--day", type=int, default=None,
+                    help="histogram hours from run day N (peak nucleation in t = N-1..N d, then local midnight)")
     ap.add_argument("--f17", action="store_true", help="only the paper-f17 coagulation-row figure")
     ap.add_argument("--avg", choices=sorted(AVG_S), default=None,
                     help="averaging window (default 600s for the rate lines, 1h for the heatmaps)")
@@ -440,7 +446,7 @@ def _cli():
         for norm in ("box", "per_total_H2SO4", "per_particle_H2SO4"):
             fig_f17_coag([t for t in tags if not t.endswith("_ctrl")], norm)
         return
-    main(tags, a.avg or "600s", a.avg or "1h")
+    main(tags, a.avg or "600s", a.avg or "1h", a.day)
 
 
 if __name__ == "__main__":
