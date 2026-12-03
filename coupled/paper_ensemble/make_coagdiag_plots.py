@@ -133,9 +133,7 @@ def size_rows(rows, tag):
             ax.axhline(0, color=INK2, lw=0.6)
             ax.set_xscale("log")
             ax.set_xlim(1.5e-3, 3.0)
-            if r == 0:
-                ax.set_title(title, color=INK, fontsize=11)
-            else:
+            if r == 1:                                      # case titles sit on the time-series row above
                 ax.set_xlabel("dry diameter (µm)", color=INK2)
             ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
             ax.tick_params(colors=INK2)
