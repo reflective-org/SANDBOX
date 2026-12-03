@@ -174,8 +174,58 @@ def find(tag, token):
     return hits[0] if hits else None
 
 
+def rate_diff_figure(tags, avg="1h", floor=1e-3):
+    from matplotlib.lines import Line2D
+    """% difference of each variant's process rates from ``tags[0]`` (rows = process, columns =
+    case; line style = variant, colour = process). Windows where the reference rate is below
+    ``floor`` x its run maximum (night-time nucleation/condensation) are blanked: their % is noise."""
+    ref, others = tags[0], tags[1:]
+    fig, axs = plt.subplots(len(PROCS), len(CASES), figsize=(13, 8.2), sharex=True, sharey="row",
+                            constrained_layout=True)
+    for c, (token, title) in enumerate(CASES):
+        f0 = find(ref, token)
+        if f0 is None:
+            continue
+        tm, r0 = rates(f0, AVG_S[avg])
+        for p, (key, name, col) in enumerate(PROCS):
+            ax = axs[p][c]
+            base = r0[key]
+            ok = base >= floor * np.nanmax(base)
+            for tag in others:
+                f = find(tag, token)
+                if f is None:
+                    continue
+                _, r = rates(f, AVG_S[avg])
+                d = np.where(ok, 100.0 * (r[key] - base) / base, np.nan)
+                ax.plot(tm / 86400.0, d, color=col, lw=1.3, ls=F17_STYLE.get(tag, "-"), label=tag)
+            ax.axhline(0, color=INK2, lw=0.6)
+            for y in (-1, 1):
+                ax.axhline(y, color=INK2, lw=0.5, ls=(0, (2, 3)))
+            ax.set_xlim(0, 10)
+            ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
+            ax.tick_params(colors=INK2)
+            for sp in ("top", "right"):
+                ax.spines[sp].set_visible(False)
+            if p == 0:
+                ax.set_title(title, color=INK, fontsize=11)
+            if p == len(PROCS) - 1:
+                ax.set_xlabel("time since release (d)", color=INK2)
+            if c == 0:
+                ax.set_ylabel(f"{name}\n% vs {ref}", color=INK2)
+    key = [Line2D([], [], color=INK2, lw=1.4, ls=F17_STYLE.get(t, "-"), label=t) for t in others]
+    fig.legend(handles=key, loc="outside right center", frameon=False, fontsize=8.5)
+    fig.suptitle(f"Process mass rates ({avg} means): % difference from {ref}\n"
+                 f"dotted guides at ±1 %; windows below {floor:g} × the run maximum blanked", color=INK, fontsize=11)
+    out = os.path.join(ROOT, "coag_rate_diff_" + "_vs_".join(tags) + ".png")
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(out)
+
+
 def main(tags, avg="600s", bin_avg="1h"):
     tags = [t for t in tags if os.path.isdir(os.path.join(ROOT, t))]
+    if len(tags) > 1:
+        rate_diff_figure(tags)
     if not tags:
         sys.exit(f"no run_coagdiag output under {ROOT}")
     sized = all(has_bins(find(tags[0], tok)) for tok, _ in CASES)
