@@ -126,8 +126,7 @@ def size_rows(rows, tag):
         for r, (which, i) in enumerate(zip(("peak nucleation", "night"), hours)):
             ax = rows[r][c]
             _stack(ax, dp, [SIZE_SIGN.get(k, 1.0) * rates_h[k][i] / dlog * 1e3 for k in SIZE_PROCS], cols)
-            pos = dict(x=0.98, y=0.04, ha="right", va="bottom") if r == 0 else \
-                dict(x=0.02, y=0.96, ha="left", va="top")                 # the empty corner of each row
+            pos = dict(x=0.98, y=0.04, ha="right", va="bottom")    # lower right: empty in both rows
             ax.text(pos["x"], pos["y"], f"{which}:\n{_local(i)}", transform=ax.transAxes,
                     ha=pos["ha"], va=pos["va"],
                     fontsize=8, color=INK2)
