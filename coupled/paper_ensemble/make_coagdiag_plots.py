@@ -34,7 +34,7 @@ import numpy as np  # noqa: E402
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(_HERE, "runs_coagdiag")
-TAGS = ("euler", "heun", "heun_gas", "heun_gas_relaxed")
+TAGS = ("euler", "heun", "heun_gas")          # heun_gas_relaxed fails L28 (RESULTS.md); pass it explicitly to plot
 CASES = (("cg0p5", "coag kernel × 0.5"), ("cg1", "coag kernel × 1"), ("cg2", "coag kernel × 2"))
 PROCS = (("nuc_mass_cum_kg", "nucleation", "#257de0"),        # validated palette; coag = orange/yellow, cond = green
          ("cond_mass_cum_kg", "condensation", "#00b894"),
