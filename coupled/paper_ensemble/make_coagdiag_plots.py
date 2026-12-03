@@ -80,6 +80,7 @@ def size_row(axes, tag):
                         label=f"{name}, {dlab}")
         ax.set_xscale("log")
         ax.set_yscale("log")
+        ax.set_ylim(1e-13, 1e-2)          # 11 decades; the 1e-24 nucleation tail beyond bin 0 is clipped
         ax.set_title(title, color=INK, fontsize=11)
         ax.set_xlabel("dry diameter (µm)", color=INK2)
         ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
