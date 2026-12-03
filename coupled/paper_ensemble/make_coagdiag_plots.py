@@ -229,6 +229,11 @@ def bin_figure(tags, avg):
         print(out)
 
 
+#: y-limits of the submitted paper f17's coagulation row (per plume particulate H2SO4, C1 + C2), read
+#: off final_v2/f17_submitted_screenshot.png by pixel position against its log gridlines (+-1 %):
+#: SA 6.2 - 6.3e2 m^2 g^-1, number 3.2e7 - 6.7e12 ug^-1. Used for both per-mass versions.
+F17_SUBMITTED_YLIM = {"sa": (6.2, 6.3e2), "n": (3.2e7, 6.7e12)}
+
 F17_STYLE = {"euler": "-", "euler_totals_only": "-", "heun": (0, (5.0, 2.5)), "heun_gas": (0, (1.2, 1.6)),
              "heun_gas_relaxed": (0, (6.0, 2.0, 1.2, 2.0))}
 
@@ -284,10 +289,9 @@ def fig_f17_coag(tags, norm="box"):
     if norm == "box":
         axs[0].set_ylim(bottom=1e-1)
         axs[1].set_ylim(bottom=1e3)
-    else:                                  # as fig_totals: range from t > 6 h (early hours divide by ~0)
-        for c in (0, 1):
-            v = np.concatenate([x[c][np.isfinite(x[c]) & (x[c] > 0)] for x in late])
-            axs[c].set_ylim(v.min() / 2, v.max() * 2)
+    else:                                  # the submitted f17's coagulation-row limits (F17_SUBMITTED_YLIM)
+        axs[0].set_ylim(*F17_SUBMITTED_YLIM["sa"])
+        axs[1].set_ylim(*F17_SUBMITTED_YLIM["n"])
     for ax in axs:
         p4._days_axis(ax)
         ax.grid(True, color=p4.GRIDC, lw=0.5)
