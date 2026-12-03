@@ -126,9 +126,9 @@ def size_rows(rows, tag):
         for r, (which, i) in enumerate(zip(("peak nucleation", "night"), hours)):
             ax = rows[r][c]
             _stack(ax, dp, [SIZE_SIGN.get(k, 1.0) * rates_h[k][i] / dlog * 1e3 for k in SIZE_PROCS], cols)
-            pos = dict(x=0.98, y=0.04, ha="right", va="bottom")    # lower right: empty in both rows
-            ax.text(pos["x"], pos["y"], f"{which}:\n{_local(i)}", transform=ax.transAxes,
-                    ha=pos["ha"], va=pos["va"],
+            hl = RELEASE_LOCAL_H + i                                # compact label, upper right (> 0.5 um: empty)
+            ax.text(0.98, 0.96, f"{which}\nt = {i}–{i + 1} h\n{int(hl % 24):02d}–{int((hl + 1) % 24):02d} h local",
+                    transform=ax.transAxes, ha="right", va="top", linespacing=1.3,
                     fontsize=8, color=INK2)
             ax.axhline(0, color=INK2, lw=0.6)
             ax.set_xscale("log")
