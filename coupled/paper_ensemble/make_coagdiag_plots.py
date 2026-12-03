@@ -94,45 +94,52 @@ def _local(i):
     return f"t = {i}–{i + 1} h ({int(h % 24):02d}:00–{int((h + 1) % 24):02d}:00 local)"
 
 
-def size_row(axes, tag):
-    """Top row: per-bin mass-rate size distributions (linear dM/dlog10Dp, g/s), hourly means at the hour of
-    peak nucleation and the following local-midnight hour, one panel per case; filled step histograms,
-    the night hour hatched. Returns legend handles."""
+def _stack(ax, dp, ys, cols):
+    """Stacked step histogram: positive parts stacked up from 0, negative parts stacked down."""
+    up, dn = np.zeros_like(dp), np.zeros_like(dp)
+    for y, col in zip(ys, cols):
+        pos, neg = np.clip(y, 0, None), np.clip(y, None, 0)
+        for lo, part in ((up, pos), (dn, neg)):
+            hi = lo + part
+            if np.any(part != 0):
+                ax.fill_between(dp, lo, hi, step="mid", facecolor=col, alpha=0.85,
+                                edgecolor="white", lw=0.4)
+            lo[:] = hi
+
+
+def size_rows(rows, tag):
+    """Two rows of per-bin mass-rate size distributions (linear dM/dlog10Dp, g/s), stacked nucleation +
+    condensation + coagulation gain: row 0 = the hourly mean at the hour of peak nucleation, row 1 = the
+    following local-midnight hour; one panel per case. Returns legend handles."""
     from matplotlib.patches import Patch
     names = dict(BIN_PROCS)
-    for ax, (token, title) in zip(axes, CASES):
+    cols = [BIN_COLOR[k] for k in SIZE_PROCS]
+    for c, (token, title) in enumerate(CASES):
         f = find(tag, token)
         z = np.load(f)
         dp = z["dp_mid_um"]
         dlog = np.gradient(np.log10(dp))
-        ip, i_n = peak_and_night_hours(f)
-        for which, i in (("peak", ip), ("night", i_n)):
-            st = SIZE_FILL[which]
-            for key in SIZE_PROCS:
-                _, rr = window_rates(z["t"], z[key], 3600.0)
-                y, col = rr[i] / dlog * 1e3, BIN_COLOR[key]
-                ax.fill_between(dp, y, step="mid", facecolor=col, alpha=st["alpha"], edgecolor="none", lw=0)
-                if st["hatch"]:
-                    ax.fill_between(dp, y, step="mid", facecolor="none", edgecolor=col, hatch=st["hatch"],
-                                    lw=0, alpha=0.7)
-                ax.step(dp, y, where="mid", color=col, lw=1.1, ls=st["ls"])
-        ax.text(0.98, 0.97, f"peak nucleation: {_local(ip)}\nnight: {_local(i_n)}", transform=ax.transAxes,
-                ha="right", va="top", fontsize=8, color=INK2)
-        ax.axhline(0, color=INK2, lw=0.6)
-        ax.set_xscale("log")
-        ax.set_xlim(1.5e-3, 3.0)
-        ax.set_title(title, color=INK, fontsize=11)
-        ax.set_xlabel("dry diameter (µm)", color=INK2)
-        ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
-        ax.tick_params(colors=INK2)
-        for sp in ("top", "right"):
-            ax.spines[sp].set_visible(False)
-    axes[0].set_ylabel("hourly mean mass rate,\ndM/dlog$_{10}$D$_p$ (g s$^{-1}$)", color=INK2)
-    hs = [Patch(facecolor=BIN_COLOR[k], alpha=0.5, edgecolor=BIN_COLOR[k], label=names[k]) for k in SIZE_PROCS]
-    hs += [Patch(facecolor="#9a9a9a", alpha=0.45, edgecolor=INK2, label="peak-nucleation hour (filled)"),
-           Patch(facecolor="#9a9a9a", alpha=0.15, edgecolor=INK2, hatch="////", ls="--",
-                 label="night hour, 00–01 local (hatched)")]
-    return hs
+        hours = peak_and_night_hours(f)
+        rates_h = {k: window_rates(z["t"], z[k], 3600.0)[1] for k in SIZE_PROCS}
+        for r, (which, i) in enumerate(zip(("peak nucleation", "night"), hours)):
+            ax = rows[r][c]
+            _stack(ax, dp, [rates_h[k][i] / dlog * 1e3 for k in SIZE_PROCS], cols)
+            ax.text(0.98, 0.95, f"{which}: {_local(i)}", transform=ax.transAxes, ha="right", va="top",
+                    fontsize=8, color=INK2)
+            ax.axhline(0, color=INK2, lw=0.6)
+            ax.set_xscale("log")
+            ax.set_xlim(1.5e-3, 3.0)
+            if r == 0:
+                ax.set_title(title, color=INK, fontsize=11)
+            else:
+                ax.set_xlabel("dry diameter (µm)", color=INK2)
+            ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
+            ax.tick_params(colors=INK2)
+            for sp in ("top", "right"):
+                ax.spines[sp].set_visible(False)
+    for r, lab in enumerate(("peak-nucleation hour", "night hour")):
+        rows[r][0].set_ylabel(f"{lab}\ndM/dlog$_{{10}}$D$_p$ (g s$^{{-1}}$)", color=INK2)
+    return [Patch(facecolor=BIN_COLOR[k], alpha=0.85, label=names[k]) for k in SIZE_PROCS]
 
 
 def window_rates(t, cum, window):
@@ -169,15 +176,20 @@ def main(tags, avg="600s", bin_avg="1h"):
     if not tags:
         sys.exit(f"no run_coagdiag output under {ROOT}")
     sized = all(has_bins(find(tags[0], tok)) for tok, _ in CASES)
-    fig = plt.figure(figsize=(13, 8.2), constrained_layout=True)
-    sub = fig.subfigures(2, 1, height_ratios=[1, 1])
-    top = sub[0].subplots(1, 3, sharey=True)
-    bot = sub[1].subplots(1, 3, sharey=True)
+    fig = plt.figure(figsize=(13, 10.5) if sized else (13, 8.2), constrained_layout=True)
+    sub = fig.subfigures(2, 1, height_ratios=[2, 1] if sized else [1, 1])
     if sized:
-        hs = size_row(top, tags[0])
+        rows_top = sub[0].subplots(2, 3, sharex=True)
+        for r in range(2):                                  # one y scale per row
+            for ax in rows_top[r][1:]:
+                ax.sharey(rows_top[r][0])
+        top = rows_top[0]
+        hs = size_rows(rows_top, tags[0])
         sub[0].legend(handles=hs, frameon=False, fontsize=8.5, loc="outside right upper")
     else:
+        top = sub[0].subplots(1, 3, sharey=True)
         print(f"[{tags[0]}] no per-bin cumulatives -- top row shows the first-day rates instead")
+    bot = sub[1].subplots(1, 3, sharey=True)
     for row, axes in ((0, top), (1, bot)):
         if row == 0 and sized:
             continue
