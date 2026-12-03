@@ -72,26 +72,52 @@ def day_mean_bin_rates(path, day, signed=False):
 
 #: processes in the size-distribution panels (coagulation loss left out)
 SIZE_PROCS = ("nuc_mass_bin_cum_kg", "cond_mass_bin_cum_kg", "coag_gain_bin_cum_kg")
-#: day 1 = translucent fill; day 10 = lighter fill + hatching (pattern, not colour, carries the day)
-SIZE_FILL = {1: dict(alpha=0.30, hatch=None), 10: dict(alpha=0.10, hatch="////")}
+#: peak-nucleation hour = translucent fill; night hour = lighter fill + hatching (pattern carries the hour)
+SIZE_FILL = {"peak": dict(alpha=0.30, hatch=None, ls="-"), "night": dict(alpha=0.10, hatch="////", ls="--")}
+RELEASE_LOCAL_H = 6.0      # run_v2: 06:00 local release at lon 0 (local time = UTC)
+
+
+def peak_and_night_hours(path):
+    """(i_peak, i_night) indices of hourly windows (aligned to t = 0): the hour with the largest
+    nucleation mass rate over the run, and 00:00-01:00 local on the night after it."""
+    z = np.load(path)
+    tm, r = window_rates(z["t"], z["nuc_mass_cum_kg"], 3600.0)
+    ip = int(np.nanargmax(r))
+    local_end = RELEASE_LOCAL_H + ip + 1.0                         # local hour at the end of the peak window
+    i_n = ip + 1 + int(np.ceil((24.0 - local_end % 24.0) % 24.0))   # first window starting at local 00:00
+    return ip, min(i_n, len(tm) - 1)
+
+
+def _local(i):
+    """Hourly window i as hours since release and local clock time."""
+    h = RELEASE_LOCAL_H + i
+    return f"t = {i}–{i + 1} h ({int(h % 24):02d}:00–{int((h + 1) % 24):02d}:00 local)"
 
 
 def size_row(axes, tag):
-    """Top row: per-bin mass-rate size distributions (linear dM/dlog10Dp, g/s), day-1 and day-10 means,
-    one panel per case; filled step histograms, day 10 hatched. Returns legend handles."""
+    """Top row: per-bin mass-rate size distributions (linear dM/dlog10Dp, g/s), hourly means at the hour of
+    peak nucleation and the following local-midnight hour, one panel per case; filled step histograms,
+    the night hour hatched. Returns legend handles."""
     from matplotlib.patches import Patch
     names = dict(BIN_PROCS)
     for ax, (token, title) in zip(axes, CASES):
         f = find(tag, token)
-        for day, ls, _ in SIZE_DAYS:
-            dp, r = day_mean_bin_rates(f, day, signed=True)
+        z = np.load(f)
+        dp = z["dp_mid_um"]
+        dlog = np.gradient(np.log10(dp))
+        ip, i_n = peak_and_night_hours(f)
+        for which, i in (("peak", ip), ("night", i_n)):
+            st = SIZE_FILL[which]
             for key in SIZE_PROCS:
-                col, st, y = BIN_COLOR[key], SIZE_FILL[day], r[key] * 1e3
+                _, rr = window_rates(z["t"], z[key], 3600.0)
+                y, col = rr[i] / dlog * 1e3, BIN_COLOR[key]
                 ax.fill_between(dp, y, step="mid", facecolor=col, alpha=st["alpha"], edgecolor="none", lw=0)
                 if st["hatch"]:
                     ax.fill_between(dp, y, step="mid", facecolor="none", edgecolor=col, hatch=st["hatch"],
                                     lw=0, alpha=0.7)
-                ax.step(dp, y, where="mid", color=col, lw=1.1, ls=ls)
+                ax.step(dp, y, where="mid", color=col, lw=1.1, ls=st["ls"])
+        ax.text(0.98, 0.97, f"peak nucleation: {_local(ip)}\nnight: {_local(i_n)}", transform=ax.transAxes,
+                ha="right", va="top", fontsize=8, color=INK2)
         ax.axhline(0, color=INK2, lw=0.6)
         ax.set_xscale("log")
         ax.set_xlim(1.5e-3, 3.0)
@@ -101,11 +127,11 @@ def size_row(axes, tag):
         ax.tick_params(colors=INK2)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
-    axes[0].set_ylabel("mean mass rate, dM/dlog$_{10}$D$_p$ (g s$^{-1}$)", color=INK2)
+    axes[0].set_ylabel("hourly mean mass rate,\ndM/dlog$_{10}$D$_p$ (g s$^{-1}$)", color=INK2)
     hs = [Patch(facecolor=BIN_COLOR[k], alpha=0.5, edgecolor=BIN_COLOR[k], label=names[k]) for k in SIZE_PROCS]
-    hs += [Patch(facecolor="#9a9a9a", alpha=0.45, edgecolor=INK2, label="day 1 (filled, solid edge)"),
+    hs += [Patch(facecolor="#9a9a9a", alpha=0.45, edgecolor=INK2, label="peak-nucleation hour (filled)"),
            Patch(facecolor="#9a9a9a", alpha=0.15, edgecolor=INK2, hatch="////", ls="--",
-                 label="day 10 (hatched, dashed edge)")]
+                 label="night hour, 00–01 local (hatched)")]
     return hs
 
 
