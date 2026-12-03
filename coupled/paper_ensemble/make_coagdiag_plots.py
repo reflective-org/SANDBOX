@@ -53,8 +53,9 @@ def has_bins(path):
     return path is not None and all(k in np.load(path).files for k, _ in BIN_PROCS)
 
 
-def day_mean_bin_rates(path, day):
-    """(dp_mid_um, {key: mean rate per dlog10Dp [kg/s] over day ``day``}) from the per-bin cumulatives."""
+def day_mean_bin_rates(path, day, signed=False):
+    """(dp_mid_um, {key: mean rate per dlog10Dp [kg/s] over day ``day``}) from the per-bin cumulatives.
+    ``signed=False`` masks non-positive bins (log axes); True keeps them (linear axes)."""
     z = np.load(path)
     t, dp = z["t"], z["dp_mid_um"]
     a, b = (day - 1) * 86400.0, day * 86400.0
@@ -65,29 +66,47 @@ def day_mean_bin_rates(path, day):
         ca = np.array([np.interp(a, t, c[:, k]) for k in range(c.shape[1])])
         cb = np.array([np.interp(b, t, c[:, k]) for k in range(c.shape[1])])
         r = (cb - ca) / (b - a) / dlog
-        out[key] = np.where(r > 0, r, np.nan)
+        out[key] = r if signed else np.where(r > 0, r, np.nan)
     return dp, out
 
 
+#: processes in the size-distribution panels (coagulation loss left out)
+SIZE_PROCS = ("nuc_mass_bin_cum_kg", "cond_mass_bin_cum_kg", "coag_gain_bin_cum_kg")
+#: day 1 = translucent fill; day 10 = lighter fill + hatching (pattern, not colour, carries the day)
+SIZE_FILL = {1: dict(alpha=0.30, hatch=None), 10: dict(alpha=0.10, hatch="////")}
+
+
 def size_row(axes, tag):
-    """Top row: per-bin mass-rate size distributions, day-1 and day-10 means, one panel per case."""
+    """Top row: per-bin mass-rate size distributions (linear dM/dlog10Dp, g/s), day-1 and day-10 means,
+    one panel per case; filled step histograms, day 10 hatched. Returns legend handles."""
+    from matplotlib.patches import Patch
+    names = dict(BIN_PROCS)
     for ax, (token, title) in zip(axes, CASES):
         f = find(tag, token)
-        for day, ls, dlab in SIZE_DAYS:
-            dp, r = day_mean_bin_rates(f, day)
-            for key, name in BIN_PROCS:
-                ax.plot(dp, r[key], drawstyle="steps-mid", color=BIN_COLOR[key], ls=ls, lw=1.6,
-                        label=f"{name}, {dlab}")
+        for day, ls, _ in SIZE_DAYS:
+            dp, r = day_mean_bin_rates(f, day, signed=True)
+            for key in SIZE_PROCS:
+                col, st, y = BIN_COLOR[key], SIZE_FILL[day], r[key] * 1e3
+                ax.fill_between(dp, y, step="mid", facecolor=col, alpha=st["alpha"], edgecolor="none", lw=0)
+                if st["hatch"]:
+                    ax.fill_between(dp, y, step="mid", facecolor="none", edgecolor=col, hatch=st["hatch"],
+                                    lw=0, alpha=0.7)
+                ax.step(dp, y, where="mid", color=col, lw=1.1, ls=ls)
+        ax.axhline(0, color=INK2, lw=0.6)
         ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_ylim(1e-13, 1e-2)          # 11 decades; the 1e-24 nucleation tail beyond bin 0 is clipped
+        ax.set_xlim(1.5e-3, 3.0)
         ax.set_title(title, color=INK, fontsize=11)
         ax.set_xlabel("dry diameter (µm)", color=INK2)
         ax.grid(True, which="major", color="#e6e6e6", lw=0.6)
         ax.tick_params(colors=INK2)
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
-    axes[0].set_ylabel("mean mass rate, dM/dlog$_{10}$D$_p$ (kg s$^{-1}$)", color=INK2)
+    axes[0].set_ylabel("mean mass rate, dM/dlog$_{10}$D$_p$ (g s$^{-1}$)", color=INK2)
+    hs = [Patch(facecolor=BIN_COLOR[k], alpha=0.5, edgecolor=BIN_COLOR[k], label=names[k]) for k in SIZE_PROCS]
+    hs += [Patch(facecolor="#9a9a9a", alpha=0.45, edgecolor=INK2, label="day 1 (filled, solid edge)"),
+           Patch(facecolor="#9a9a9a", alpha=0.15, edgecolor=INK2, hatch="////", ls="--",
+                 label="day 10 (hatched, dashed edge)")]
+    return hs
 
 
 def window_rates(t, cum, window):
@@ -129,9 +148,8 @@ def main(tags, avg="600s", bin_avg="1h"):
     top = sub[0].subplots(1, 3, sharey=True)
     bot = sub[1].subplots(1, 3, sharey=True)
     if sized:
-        size_row(top, tags[0])
-        h, lab = top[0].get_legend_handles_labels()
-        sub[0].legend(h, lab, frameon=False, fontsize=8.5, loc="outside right upper")
+        hs = size_row(top, tags[0])
+        sub[0].legend(handles=hs, frameon=False, fontsize=8.5, loc="outside right upper")
     else:
         print(f"[{tags[0]}] no per-bin cumulatives -- top row shows the first-day rates instead")
     for row, axes in ((0, top), (1, bot)):
