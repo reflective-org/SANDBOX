@@ -36,16 +36,16 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(_HERE, "runs_coagdiag")
 TAGS = ("euler", "heun", "heun_gas", "heun_gas_relaxed")
 CASES = (("cg0p5", "coag kernel × 0.5"), ("cg1", "coag kernel × 1"), ("cg2", "coag kernel × 2"))
-PROCS = (("nuc_mass_cum_kg", "nucleation", "#257de0"),        # validated categorical slots 1-3
-         ("cond_mass_cum_kg", "condensation", "#f47230"),
-         ("coag_growth_cum_kg", "coagulation growth", "#00b894"))
+PROCS = (("nuc_mass_cum_kg", "nucleation", "#257de0"),        # validated palette; coag = orange/yellow, cond = green
+         ("cond_mass_cum_kg", "condensation", "#00b894"),
+         ("coag_growth_cum_kg", "coagulation growth", "#e8590c"))
 STYLE = {"euler": "-", "heun": "--", "heun_gas": ":", "heun_gas_relaxed": "-."}
 INK, INK2 = "#1f1f1f", "#6b6b6b"
 AVG_S = {"600s": 600.0, "1h": 3600.0, "1d": 86400.0}
 BIN_PROCS = (("nuc_mass_bin_cum_kg", "nucleation"), ("cond_mass_bin_cum_kg", "condensation"),
              ("coag_gain_bin_cum_kg", "coagulation gain"), ("coag_loss_bin_cum_kg", "coagulation loss"))
-BIN_COLOR = {"nuc_mass_bin_cum_kg": "#257de0", "cond_mass_bin_cum_kg": "#f47230",   # validated 4-slot set
-             "coag_gain_bin_cum_kg": "#00b894", "coag_loss_bin_cum_kg": "#f2a600"}
+BIN_COLOR = {"nuc_mass_bin_cum_kg": "#257de0", "cond_mass_bin_cum_kg": "#00b894",   # validated 4-slot set
+             "coag_gain_bin_cum_kg": "#e8590c", "coag_loss_bin_cum_kg": "#f2a600"}
 SIZE_DAYS = ((1, "-", "day 1"), (10, "--", "day 10"))      # day d = window [(d-1), d] x 86400 s
 
 
