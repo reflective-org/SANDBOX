@@ -70,8 +70,10 @@ def day_mean_bin_rates(path, day, signed=False):
     return dp, out
 
 
-#: processes in the size-distribution panels (coagulation loss left out)
-SIZE_PROCS = ("nuc_mass_bin_cum_kg", "cond_mass_bin_cum_kg", "coag_gain_bin_cum_kg")
+#: processes in the size-distribution panels (coagulation loss drawn below zero)
+SIZE_PROCS = ("nuc_mass_bin_cum_kg", "cond_mass_bin_cum_kg", "coag_gain_bin_cum_kg", "coag_loss_bin_cum_kg")
+#: sign applied before stacking: coagulation loss (stored as a positive magnitude) is drawn below zero
+SIZE_SIGN = {"coag_loss_bin_cum_kg": -1.0}
 #: peak-nucleation hour = translucent fill; night hour = lighter fill + hatching (pattern carries the hour)
 SIZE_FILL = {"peak": dict(alpha=0.30, hatch=None, ls="-"), "night": dict(alpha=0.10, hatch="////", ls="--")}
 RELEASE_LOCAL_H = 6.0      # run_v2: 06:00 local release at lon 0 (local time = UTC)
@@ -123,8 +125,8 @@ def size_rows(rows, tag):
         rates_h = {k: window_rates(z["t"], z[k], 3600.0)[1] for k in SIZE_PROCS}
         for r, (which, i) in enumerate(zip(("peak nucleation", "night"), hours)):
             ax = rows[r][c]
-            _stack(ax, dp, [rates_h[k][i] / dlog * 1e3 for k in SIZE_PROCS], cols)
-            ax.text(0.98, 0.95, f"{which}: {_local(i)}", transform=ax.transAxes, ha="right", va="top",
+            _stack(ax, dp, [SIZE_SIGN.get(k, 1.0) * rates_h[k][i] / dlog * 1e3 for k in SIZE_PROCS], cols)
+            ax.text(0.98, 0.04, f"{which}:\n{_local(i)}", transform=ax.transAxes, ha="right", va="bottom",
                     fontsize=8, color=INK2)
             ax.axhline(0, color=INK2, lw=0.6)
             ax.set_xscale("log")
@@ -139,7 +141,8 @@ def size_rows(rows, tag):
                 ax.spines[sp].set_visible(False)
     for r, lab in enumerate(("peak-nucleation hour", "night hour")):
         rows[r][0].set_ylabel(f"{lab}\ndM/dlog$_{{10}}$D$_p$ (g s$^{{-1}}$)", color=INK2)
-    return [Patch(facecolor=BIN_COLOR[k], alpha=0.85, label=names[k]) for k in SIZE_PROCS]
+    return [Patch(facecolor=BIN_COLOR[k], alpha=0.85,
+                  label=names[k] + (" (below zero)" if k in SIZE_SIGN else "")) for k in SIZE_PROCS]
 
 
 def window_rates(t, cum, window):
