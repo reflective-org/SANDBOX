@@ -9,6 +9,7 @@ configurations (tag):
 
 ====================  ==================================================================
 ``euler``             pinned TOMAS, fixed forward-Euler coagulation (diagnostics only)
+``euler_merged``      the same settings on the merged tomas-jax (separates merge numerics from Heun)
 ``heun``              + ``coag_solver='heun_adaptive'``  (merged tomas-jax branch)
 ``heun_gas``          + ``tomas_gas_substep='adaptive'`` (in-TOMAS counters + sub-step counters)
 ``heun_gas_relaxed``  as ``heun_gas`` with ``micro_eps=0.1``, ``micro_cap_s=60``
@@ -47,6 +48,7 @@ SET_NAME = "coagdiag"
 _BASE = dict(process_diagnostics=True)
 TAGS = {
     "euler": dict(_BASE),
+    "euler_merged": dict(_BASE),           # euler on the merged tomas-jax: isolates the merge's numerics
     "heun": dict(_BASE, coag_solver="heun_adaptive"),
     "heun_gas": dict(_BASE, coag_solver="heun_adaptive", tomas_gas_substep="adaptive"),
     "heun_gas_relaxed": dict(_BASE, coag_solver="heun_adaptive", tomas_gas_substep="adaptive",
